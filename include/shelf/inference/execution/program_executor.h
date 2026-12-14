@@ -248,6 +248,9 @@ struct McuMtpVerifyTail {
     McuPleGatherDesc ple_gather{};
     int32_t* host_emitted_ring = nullptr;
     uint32_t host_emitted_capacity = 0u;
+    const int32_t* ngram_history_tokens = nullptr;
+    uint32_t ngram_history_len = 0u;
+    bool ngram_requested = false;
 
     bool executed = false;
     uint32_t accepted_drafts = 0u;
@@ -263,6 +266,9 @@ struct McuMtpVerifyTail {
     uint32_t loop_accepted_drafts = 0u;
     uint32_t loop_total_emitted = 0u;
     uint32_t loop_verify_rows = 0u;
+    uint32_t loop_ngram_replace_hits = 0u;
+    uint32_t loop_ngram_extend_hits = 0u;
+    uint32_t loop_ngram_full_skip_hits = 0u;
     uint32_t final_target_pos = 0u;
     uint32_t final_last_pos = 0u;
     uint32_t final_last_len = 0u;

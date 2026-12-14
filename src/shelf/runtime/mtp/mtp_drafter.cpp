@@ -4023,7 +4023,9 @@ Result<MtpAutonomousOutput> mtp_spec_step_autonomous(
     state::PagedSequenceState& target_sequence,
     int32_t pending_token,
     uint32_t remaining_tokens,
-    int32_t stop_after_token) {
+    int32_t stop_after_token,
+    std::span<const int32_t> history_prefix,
+    bool ngram_requested) {
     MtpAutonomousOutput out{};
     static const bool auto_enabled = [] {
         const char* env = std::getenv("SHELF_MCU_MTP");
@@ -4163,6 +4165,9 @@ Result<MtpAutonomousOutput> mtp_spec_step_autonomous(
     out.emitted.resize(std::min<uint32_t>(remaining_tokens, 512u), -1);
     mcu_tail.host_emitted_ring = out.emitted.data();
     mcu_tail.host_emitted_capacity = static_cast<uint32_t>(out.emitted.size());
+    mcu_tail.ngram_history_tokens = history_prefix.empty() ? nullptr : history_prefix.data();
+    mcu_tail.ngram_history_len = static_cast<uint32_t>(history_prefix.size());
+    mcu_tail.ngram_requested = ngram_requested;
 
     std::vector<int32_t> dummy_tokens(verify_count, pending_token);
     mcu_tail.host_verify_tokens = dummy_tokens.data();

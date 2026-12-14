@@ -36,9 +36,45 @@ constexpr uint32_t kMtpPlanNodes = 64u;
 constexpr uint32_t kMtpSingleStartPc = 46u;
 constexpr uint32_t kMtpEndPc = 59u;
 constexpr uint32_t kMtpVariants = 14u;
-constexpr uint32_t kMtpPtrSlots = 22u;
+constexpr uint32_t kMtpPtrSlots = 23u;
 constexpr uint32_t kMtpVerifyGrid = 128u;
 constexpr uint32_t kMtpEmittedRingCap = 512u;
+
+inline uint64_t host_ngram_splitmix64(uint64_t x) noexcept {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30u)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27u)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31u);
+}
+
+inline uint32_t host_ngram_bucket3(int32_t a, int32_t b, int32_t c) noexcept {
+    const uint64_t h0 = host_ngram_splitmix64(
+        (static_cast<uint64_t>(static_cast<uint32_t>(a)) << 32u) |
+        static_cast<uint64_t>(static_cast<uint32_t>(b)));
+    return static_cast<uint32_t>(
+        host_ngram_splitmix64(
+            h0 ^ (static_cast<uint64_t>(static_cast<uint32_t>(c)) + 0x9e3779b97f4a7c15ULL)) &
+        mcu::kMcuShadowNgramBucketMask);
+}
+
+inline uint32_t host_ngram_bucket4(int32_t a, int32_t b, int32_t c, int32_t d) noexcept {
+    const uint64_t h0 = host_ngram_splitmix64(
+        (static_cast<uint64_t>(static_cast<uint32_t>(a)) << 32u) |
+        static_cast<uint64_t>(static_cast<uint32_t>(b)));
+    const uint64_t h1 = host_ngram_splitmix64(
+        (static_cast<uint64_t>(static_cast<uint32_t>(c)) << 32u) |
+        static_cast<uint64_t>(static_cast<uint32_t>(d)));
+    return static_cast<uint32_t>(
+        host_ngram_splitmix64(h0 ^ (h1 + 0x9e3779b97f4a7c15ULL)) &
+        mcu::kMcuShadowNgramBucketMask);
+}
+
+inline void host_ngram_push_way(uint32_t* bucket, uint32_t enc) noexcept {
+    bucket[3] = bucket[2];
+    bucket[2] = bucket[1];
+    bucket[1] = bucket[0];
+    bucket[0] = enc;
+}
 
 inline std::size_t align_up_256(std::size_t v) noexcept {
     return (v + 255u) & ~std::size_t{255u};
@@ -87,6 +123,7 @@ struct alignas(64) McuMtpVerifyPayload {
     mcu::McuMtpDraftStepArgs bg1_step_args{};
     mcu::McuMtpDraftStepArgs bg2_step_args{};
     mcu::McuPleGatherArgs ple_gather_args{};
+    mcu::McuShadowNgramState shadow_ngram{};
 
     int32_t verify_tokens_dev[8]{};
     uint32_t verify_positions_dev[8]{};
@@ -100,6 +137,7 @@ struct alignas(64) McuMtpVerifyPayload {
     uint32_t rollback_pending_flag = 0u;
     uint32_t branch_d0_flag = 0u;
     uint32_t branch_d1_flag = 0u;
+    uint32_t branch_bg0_flag = 0u;
     ::shelf::runtime::WeightSlot draft_weights_dev[32]{};
     ::shelf::runtime::StaticParameterSlot draft_params_dev[16]{};
 };
@@ -164,6 +202,12 @@ struct McuMtpVerifyRuntime {
     float* gdn_pp_delta = nullptr;
     float* gdn_pp_k = nullptr;
     float* gdn_pp_a = nullptr;
+    int32_t* dev_ngram_ring = nullptr;
+    uint32_t* dev_ngram_buckets3 = nullptr;
+    uint32_t* dev_ngram_buckets4 = nullptr;
+    std::vector<int32_t> host_ngram_ring;
+    std::vector<uint32_t> host_ngram_buckets3;
+    std::vector<uint32_t> host_ngram_buckets4;
 
     Status init(int dev) {
         if (initialized) return Status::make_ok();
@@ -285,7 +329,12 @@ struct McuMtpVerifyRuntime {
                                     host_emitted_ring, 0u) != hipSuccess ||
             hipMalloc(reinterpret_cast<void**>(&gdn_pp_delta), 32u * 8u * 4096u * sizeof(float)) != hipSuccess ||
             hipMalloc(reinterpret_cast<void**>(&gdn_pp_k), 32u * 8u * 4096u * sizeof(float)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&gdn_pp_a), 32u * 8u * 32u * sizeof(float)) != hipSuccess) {
+            hipMalloc(reinterpret_cast<void**>(&gdn_pp_a), 32u * 8u * 32u * sizeof(float)) != hipSuccess ||
+            hipMalloc(reinterpret_cast<void**>(&dev_ngram_ring), mcu::kMcuShadowNgramRingCap * sizeof(int32_t)) != hipSuccess ||
+            hipMalloc(reinterpret_cast<void**>(&dev_ngram_buckets3),
+                      mcu::kMcuShadowNgramBuckets * mcu::kMcuShadowNgramWays * sizeof(uint32_t)) != hipSuccess ||
+            hipMalloc(reinterpret_cast<void**>(&dev_ngram_buckets4),
+                      mcu::kMcuShadowNgramBuckets * mcu::kMcuShadowNgramWays * sizeof(uint32_t)) != hipSuccess) {
             (void)shutdown();
             return Status::hip_error("hipMalloc(mcu mtp verify runtime)", "allocation failed",
                                      __FILE__, __LINE__);
@@ -326,6 +375,7 @@ struct McuMtpVerifyRuntime {
         h_ptrs[19].ptr = reinterpret_cast<uint64_t>(&dev_payload->bg2_step_args);
         h_ptrs[20].ptr = reinterpret_cast<uint64_t>(&dev_payload->branch_d0_flag);
         h_ptrs[21].ptr = reinterpret_cast<uint64_t>(&dev_payload->branch_d1_flag);
+        h_ptrs[22].ptr = reinterpret_cast<uint64_t>(&dev_payload->branch_bg0_flag);
 
         std::array<mcu::McuPlanNode, kMtpPlanNodes> h_plan{};
         std::array<mcu::McuKernargSourceDesc, kMtpPlanNodes> h_srcs{};
@@ -356,8 +406,8 @@ struct McuMtpVerifyRuntime {
         };
 
         def(0u, 10u, kHwBar, 6);
-        def(1u, 0u, mcu::kMcuNodeInWgpMtpDraftStep, 14, 3u);
-        def(2u, 0u, mcu::kMcuNodeWaitChain, -1);
+        def(1u, 0u, mcu::kMcuNodeInWgpMtpDraftStep, 14, 2u);
+        def(2u, 29u, mcu::kMcuNodeMtpLoopBranch, 22, 3u);
         def(3u, 2u, kHwBar, 7);
         def(4u, 11u, kHwBar, 7);
         def(5u, 4u, kHwBar, 7);
@@ -563,6 +613,12 @@ struct McuMtpVerifyRuntime {
         free_dev(gdn_pp_delta);
         free_dev(gdn_pp_k);
         free_dev(gdn_pp_a);
+        free_dev(dev_ngram_ring);
+        free_dev(dev_ngram_buckets3);
+        free_dev(dev_ngram_buckets4);
+        host_ngram_ring.clear();
+        host_ngram_buckets3.clear();
+        host_ngram_buckets4.clear();
         if (signals_host != nullptr) {
             (void)hipHostFree(signals_host);
             signals_host = nullptr;
@@ -905,6 +961,87 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
             return (env != nullptr && env[0] != '\0') ? std::strtof(env, nullptr) : 3.0f;
         }();
 
+        static const bool shadow_ngram_optin = [] {
+            const char* env = std::getenv("SHELF_MCU_MTP_NGRAM");
+            return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
+        }();
+        static const uint32_t ngram_min_rep = [] {
+            const char* env = std::getenv("SHELF_MCU_MTP_NGRAM_REP");
+            if (env == nullptr || env[0] == '\0') return 6u;
+            const unsigned long v = std::strtoul(env, nullptr, 10);
+            return v >= 3ul ? static_cast<uint32_t>(v) : 3u;
+        }();
+        static const uint32_t ngram_min_ext = [] {
+            const char* env = std::getenv("SHELF_MCU_MTP_NGRAM_EXT");
+            if (env == nullptr || env[0] == '\0') return 5u;
+            const unsigned long v = std::strtoul(env, nullptr, 10);
+            return v >= 3ul ? static_cast<uint32_t>(v) : 3u;
+        }();
+        static const uint32_t ngram_min_full = [] {
+            const char* env = std::getenv("SHELF_MCU_MTP_NGRAM_FULL");
+            if (env == nullptr || env[0] == '\0') return 8u;
+            const unsigned long v = std::strtoul(env, nullptr, 10);
+            return v >= 4ul ? static_cast<uint32_t>(v) : 4u;
+        }();
+        const bool shadow_ngram_enabled = shadow_ngram_optin;
+        if (shadow_ngram_enabled) {
+            constexpr uint32_t kCap = mcu::kMcuShadowNgramRingCap;
+            constexpr uint32_t kMask = mcu::kMcuShadowNgramRingMask;
+            constexpr std::size_t kBktElems =
+                static_cast<std::size_t>(mcu::kMcuShadowNgramBuckets) * mcu::kMcuShadowNgramWays;
+            rt->host_ngram_ring.assign(kCap, 0);
+            rt->host_ngram_buckets3.assign(kBktElems, 0u);
+            rt->host_ngram_buckets4.assign(kBktElems, 0u);
+            uint32_t total = 0u;
+            if (tail->ngram_history_tokens != nullptr && tail->ngram_history_len > 0u) {
+                const uint32_t start = tail->ngram_history_len > kCap
+                    ? (tail->ngram_history_len - kCap) : 0u;
+                for (uint32_t idx = start; idx < tail->ngram_history_len; ++idx) {
+                    const uint32_t pos = total;
+                    const int32_t tok = tail->ngram_history_tokens[idx];
+                    rt->host_ngram_ring[pos & kMask] = tok;
+                    const uint32_t enc = pos + 1u;
+                    if (pos >= 2u) {
+                        const uint32_t b3 = host_ngram_bucket3(
+                            rt->host_ngram_ring[(pos - 2u) & kMask],
+                            rt->host_ngram_ring[(pos - 1u) & kMask], tok);
+                        host_ngram_push_way(
+                            &rt->host_ngram_buckets3[static_cast<std::size_t>(b3) * mcu::kMcuShadowNgramWays],
+                            enc);
+                    }
+                    if (pos >= 3u) {
+                        const uint32_t b4 = host_ngram_bucket4(
+                            rt->host_ngram_ring[(pos - 3u) & kMask],
+                            rt->host_ngram_ring[(pos - 2u) & kMask],
+                            rt->host_ngram_ring[(pos - 1u) & kMask], tok);
+                        host_ngram_push_way(
+                            &rt->host_ngram_buckets4[static_cast<std::size_t>(b4) * mcu::kMcuShadowNgramWays],
+                            enc);
+                    }
+                    ++total;
+                }
+            }
+            p.shadow_ngram.ring = rt->dev_ngram_ring;
+            p.shadow_ngram.buckets3 = rt->dev_ngram_buckets3;
+            p.shadow_ngram.buckets4 = rt->dev_ngram_buckets4;
+            p.shadow_ngram.total_tokens = total;
+            p.shadow_ngram.pending_count = 0u;
+            p.shadow_ngram.enabled = 1u;
+            p.shadow_ngram.min_match_replace = ngram_min_rep;
+            p.shadow_ngram.min_match_extend = ngram_min_ext;
+            p.shadow_ngram.min_match_full_skip = ngram_min_full;
+            p.shadow_ngram.copy_mode = 0u;
+            p.shadow_ngram.copy_streak = 0u;
+            p.shadow_ngram.fail_streak = 0u;
+            p.shadow_ngram.last_used_ngram = 0u;
+            p.shadow_ngram.bg_cand_valid = 0u;
+            p.shadow_ngram.bg_cand_mlen = 0u;
+            p.shadow_ngram.bg_pred_len = 0u;
+            p.shadow_ngram.hits_replace = 0u;
+            p.shadow_ngram.hits_extend = 0u;
+            p.shadow_ngram.hits_full_skip = 0u;
+        }
+
         const std::size_t uc_off1 = head_screen_unique_count_offset(1u, vocab, hidden, draft_hot);
         const auto* uc1_ptr =
             reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(rt->hs_scratch) + uc_off1);
@@ -943,6 +1080,8 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         p.draft0_step_args.next_draft_tokens_dev = rt->dev_payload->draft1_tokens_dev;
         p.draft0_step_args.next_draft_positions_dev = rt->dev_payload->draft1_positions_dev;
         p.draft0_step_args.branch_flag_ptr = &rt->dev_payload->branch_d0_flag;
+        p.draft0_step_args.shadow_ngram =
+            p.shadow_ngram.enabled != 0u ? &rt->dev_payload->shadow_ngram : nullptr;
         p.draft0_step_args.step_idx = 0u;
         p.draft0_step_args.margin_thresh = dyn_k_th1;
 
@@ -952,6 +1091,8 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         p.draft1_step_args.next_draft_tokens_dev = rt->dev_payload->draft2_tokens_dev;
         p.draft1_step_args.next_draft_positions_dev = rt->dev_payload->draft2_positions_dev;
         p.draft1_step_args.branch_flag_ptr = &rt->dev_payload->branch_d1_flag;
+        p.draft1_step_args.shadow_ngram =
+            p.shadow_ngram.enabled != 0u ? &rt->dev_payload->shadow_ngram : nullptr;
         p.draft1_step_args.step_idx = 1u;
         p.draft1_step_args.margin_thresh = dyn_k_th3;
 
@@ -960,9 +1101,12 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         p.draft2_step_args.next_draft_args = nullptr;
         p.draft2_step_args.step_idx = 5u;
 
-        p.bg0_step_args.ple_gather_args = run_ple_auto ? &rt->dev_payload->ple_gather_args : nullptr;
+        fill_step_common(p.bg0_step_args);
         p.bg0_step_args.rollback_args = &rt->dev_payload->rollback_args;
         p.bg0_step_args.rollback_pending_ptr = &rt->dev_payload->rollback_pending_flag;
+        p.bg0_step_args.branch_flag_ptr = &rt->dev_payload->branch_bg0_flag;
+        p.bg0_step_args.shadow_ngram =
+            p.shadow_ngram.enabled != 0u ? &rt->dev_payload->shadow_ngram : nullptr;
         p.bg0_step_args.step_idx = 2u;
 
         p.bg1_step_args.ple_gather_args = run_ple_auto ? &rt->dev_payload->ple_gather_args : nullptr;
@@ -1129,6 +1273,8 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
     p.accept_args.emitted_ring = auto_loop ? rt->dev_emitted_ring : nullptr;
     p.accept_args.loop_continue_flag = auto_loop ? &rt->dev_payload->loop_continue_flag : nullptr;
     p.accept_args.verify_wide_hidden = base_verify_args.wide_hidden_out;
+    p.accept_args.shadow_ngram =
+        (auto_loop && p.shadow_ngram.enabled != 0u) ? &rt->dev_payload->shadow_ngram : nullptr;
     p.accept_args.emitted_ring_capacity = std::min(kMtpEmittedRingCap, tail->host_emitted_capacity);
     p.accept_args.cur_target_pos = tail->cur_target_pos;
     p.accept_args.max_target_pos = tail->max_target_pos;
@@ -1220,6 +1366,20 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
     }
 
     *rt->host_accept_out = mcu::McuMtpAcceptOutput{};
+    if (auto_loop && p.shadow_ngram.enabled != 0u) {
+        if (hipMemcpyAsync(rt->dev_ngram_ring, rt->host_ngram_ring.data(),
+                           rt->host_ngram_ring.size() * sizeof(int32_t),
+                           hipMemcpyHostToDevice, stream) != hipSuccess ||
+            hipMemcpyAsync(rt->dev_ngram_buckets3, rt->host_ngram_buckets3.data(),
+                           rt->host_ngram_buckets3.size() * sizeof(uint32_t),
+                           hipMemcpyHostToDevice, stream) != hipSuccess ||
+            hipMemcpyAsync(rt->dev_ngram_buckets4, rt->host_ngram_buckets4.data(),
+                           rt->host_ngram_buckets4.size() * sizeof(uint32_t),
+                           hipMemcpyHostToDevice, stream) != hipSuccess) {
+            return Status::hip_error("hipMemcpyAsync(mcu shadow ngram)", "upload failed",
+                                     __FILE__, __LINE__);
+        }
+    }
     if (hipMemcpyAsync(rt->dev_payload, &p, sizeof(p), hipMemcpyHostToDevice, stream) != hipSuccess ||
         hipMemcpyAsync(rt->bindings, h_bind.data(), sizeof(h_bind), hipMemcpyHostToDevice, stream) != hipSuccess ||
         hipStreamSynchronize(stream) != hipSuccess) {
@@ -1290,6 +1450,16 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         tail->loop_accepted_drafts = out.loop_accepted_drafts;
         tail->loop_total_emitted = out.loop_total_emitted;
         tail->loop_verify_rows = out.loop_verify_rows;
+        tail->loop_ngram_replace_hits = out.loop_ngram_replace_hits;
+        tail->loop_ngram_extend_hits = out.loop_ngram_extend_hits;
+        tail->loop_ngram_full_skip_hits = out.loop_ngram_full_skip_hits;
+        if (p.shadow_ngram.enabled != 0u && std::getenv("SHELF_MCU_NGRAM_STATS") != nullptr) {
+            std::fprintf(stderr,
+                         "MCU_SHADOW_NGRAM: rounds=%u emitted=%u full_skip=%u replace_hits=%u extend_hits=%u\n",
+                         out.loop_rounds, out.loop_total_emitted,
+                         out.loop_ngram_full_skip_hits,
+                         out.loop_ngram_replace_hits, out.loop_ngram_extend_hits);
+        }
         tail->final_target_pos = out.final_target_pos;
         tail->final_last_pos = out.final_last_pos;
         tail->final_last_len = out.final_last_len;
