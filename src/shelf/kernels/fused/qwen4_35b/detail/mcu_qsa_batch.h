@@ -110,7 +110,9 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
                             const float frequency = args.rope_has_inv_freq && args.rope_inv_freq != nullptr
                                 ? static_cast<float>(args.rope_inv_freq[j])
                                 : powf(args.rope_theta, -2.0f * static_cast<float>(j) / 64.0f);
-                            const float angle = static_cast<float>(pos) * frequency;
+                            const uint32_t idx_pos =
+                                args.rope_positions != nullptr ? args.rope_positions[m] : pos;
+                            const float angle = static_cast<float>(idx_pos) * frequency;
                             const float c = cosf(angle);
                             const float fsn = sinf(angle);
                             y = tid < 32u ? (normed * c - s.red[tid + 32u] * fsn)
@@ -159,6 +161,10 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
                     const bf16_t* k_in =
                         reinterpret_cast<const bf16_t*>(qsa_u + ms * kQwen4_35bVerifyQsaTokStride +
                                                         kQwen4_35bVerifyQsaTokOffIdxQk) + 512u;
+                    if (args.tree_branch_leaf != 0u && step_count >= 3u &&
+                        bi + 1u == step_count && part_cnt > 0u) {
+                        --part_cnt;
+                    }
                     if (tid < 128u) partial[static_cast<uint64_t>(part_cnt) * 128u + tid] = k_in[tid];
                     ++part_cnt;
                     __syncthreads();
@@ -696,6 +702,10 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
         }
         if (sel_cnt > kQwen4_35bIdxTopK + 1u) sel_cnt = kQwen4_35bIdxTopK + 1u;
         const uint32_t visible_tok = pos + 1u;
+        const uint32_t skip_k_idx =
+            (args.tree_branch_leaf != 0u && args.rows >= 3u && m + 1u == args.rows)
+                ? (pos - 1u)
+                : 0xFFFFFFFFu;
         const uint32_t sb_begin = (split * sel_cnt) / splits;
         const uint32_t sb_end = ((split + 1u) * sel_cnt) / splits;
         const uint32_t warp = (tid >> 5u) + (helper ? 4u : 0u);
@@ -727,6 +737,7 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
                         ? (visible_tok - tok0) : args.qsa_compress_ratio;
                     for (uint32_t c = 0u; c < cells; ++c) {
                         const uint32_t k_idx = tok0 + c;
+                        if (k_idx == skip_k_idx) continue;
                         const uint32_t pg_idx = pt_pow2 ? (k_idx >> pt_shift) : (k_idx / pt);
                         const uint32_t tok_in_pg = pt_pow2 ? (k_idx & pt_mask) : (k_idx % pt);
                         const uint32_t phys = pg_idx < args.table.block_table_stride
@@ -792,6 +803,7 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
                         ? (visible_tok - tok0) : args.qsa_compress_ratio;
                     for (uint32_t c = 0u; c < cells; ++c) {
                         const uint32_t k_idx = tok0 + c;
+                        if (k_idx == skip_k_idx) continue;
                         const uint32_t pg_idx = pt_pow2 ? (k_idx >> pt_shift) : (k_idx / pt);
                         const uint32_t tok_in_pg = pt_pow2 ? (k_idx & pt_mask) : (k_idx % pt);
                         const uint32_t phys = pg_idx < args.table.block_table_stride
@@ -912,6 +924,7 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
                         const uint64_t k_step = static_cast<uint64_t>(args.rotg4_kv_heads) * k_slot_bytes;
                         const uint64_t v_step = static_cast<uint64_t>(args.rotg4_kv_heads) * 136u;
                         for (uint32_t c = 0u; c < cells; ++c) {
+                            if (tok0 + c == skip_k_idx) continue;
                             const uint32_t tok_in_pg = tok_in_pg0 + c;
                             const bool use_sink = check_sink &&
                                 (tok0 + c < args.rotg4_format.sink_tokens) &&
@@ -927,6 +940,7 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
                     } else {
                         for (uint32_t c = 0u; c < cells; ++c) {
                             const uint32_t kpos = tok0 + c;
+                            if (kpos == skip_k_idx) continue;
                             const uint32_t pg_idx = pt_pow2 ? (kpos >> pt_shift) : (kpos / pt);
                             const uint32_t tok_in_pg = pt_pow2 ? (kpos & pt_mask) : (kpos % pt);
                             const uint32_t phys = pg_idx < args.table.block_table_stride

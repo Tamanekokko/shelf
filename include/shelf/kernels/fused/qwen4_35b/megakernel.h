@@ -458,6 +458,7 @@ struct Qwen4_35bMegakernelArgs {
     uint32_t* fg_my_flags = nullptr;
     uint32_t* fg_peer_flags = nullptr;
     uint32_t* fg_aborted = nullptr;
+    uint32_t tree_branch_leaf = 0u;
 };
 
 bool qwen4_35b_megakernel_supported();
