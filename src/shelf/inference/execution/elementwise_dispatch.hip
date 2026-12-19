@@ -680,6 +680,8 @@ Result<PhysicalResolveStatus> resolve_elementwise_physical(
         case ::shelf::runtime::KernelId::SCALE: {
             if (b.input_count != 1u || b.output_count != 1u)
                 return PhysicalResolveStatus::NotApplicable;
+            if (b.scalar_b > 0.0f)
+                return PhysicalResolveStatus::NotApplicable;
             auto in_res =
                 resolve_host_value(program, ::shelf::runtime::ValueId{b.input_slots[0]}, ctx);
             if (in_res.ok() && in_res.value().dtype == ValueDType::BF16) {

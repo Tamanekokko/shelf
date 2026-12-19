@@ -199,7 +199,8 @@ __device__ __forceinline__ ProgramStatus exec_paged_attention_loop(
     uint32_t head_dim,
     uint32_t num_q,
     uint32_t kv_heads,
-    float scale) {
+    float scale,
+    uint32_t sliding_window) {
     const auto& bt = env.qwen_state->block_table;
     const uint32_t rows = env.context->actual_rows;
     const uint32_t group = num_q / kv_heads;
@@ -239,8 +240,10 @@ __device__ __forceinline__ ProgramStatus exec_paged_attention_loop(
             qv[j] = (i < head_dim) ? __bfloat162float(q[i]) : 0.f;
             acc[j] = 0.f;
         }
+        const uint32_t win_start =
+            (sliding_window > 0u && visible > sliding_window) ? (visible - sliding_window) : 0u;
         float max_score = -3.402823466e+38f;
-        for (uint32_t p = 0u; p < visible; ++p) {
+        for (uint32_t p = win_start; p < visible; ++p) {
             const uint32_t lb = p / page_tokens;
             const uint32_t off = p % page_tokens;
             if (lb >= bt.block_table_stride) return ProgramStatus::INVALID_BINDING;
@@ -283,7 +286,7 @@ __device__ __forceinline__ ProgramStatus exec_paged_attention_loop(
             if (sc > max_score) max_score = sc;
         }
         float sum_exp = 0.f;
-        for (uint32_t p = 0u; p < visible; ++p) {
+        for (uint32_t p = win_start; p < visible; ++p) {
             const uint32_t lb = p / page_tokens;
             const uint32_t off = p % page_tokens;
             const uint32_t page_id = block_table[lb];
@@ -385,8 +388,8 @@ __device__ __forceinline__ ProgramStatus exec_paged_attention(
     if (bt.block_tables == nullptr || bt.block_table_stride == 0)
         return ProgramStatus::INVALID_BINDING;
     if (fp8)
-        return exec_paged_attention_loop<true>(env, q_in, out, layer, head_dim, num_q, kv_heads, scale);
-    return exec_paged_attention_loop<false>(env, q_in, out, layer, head_dim, num_q, kv_heads, scale);
+        return exec_paged_attention_loop<true>(env, q_in, out, layer, head_dim, num_q, kv_heads, scale, b.flags);
+    return exec_paged_attention_loop<false>(env, q_in, out, layer, head_dim, num_q, kv_heads, scale, b.flags);
 }
 
 }  // namespace shelf::kernel::detail

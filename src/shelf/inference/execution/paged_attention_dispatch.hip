@@ -1374,6 +1374,8 @@ Result<OptimizedLaunchResult> try_launch_paged_attention(
     if (dispatch_index >= program.dispatches.size())
         return OptimizedLaunchResult{OptimizedLaunchKind::NotApplicable};
     const auto& b = program.dispatches[dispatch_index];
+    if (b.flags > 0u && ctx.spec.max_visible_tokens > b.flags)
+        return OptimizedLaunchResult{OptimizedLaunchKind::NotApplicable};
     const bool has_mask = b.input_count == 2u && !ctx.block_mask_all_ones;
     const bool has_tree = ctx.spec.tree_anc_offsets != nullptr ||
                           ctx.spec.tree_anc_positions != nullptr ||

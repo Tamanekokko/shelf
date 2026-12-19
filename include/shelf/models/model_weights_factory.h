@@ -3,6 +3,7 @@
 #include <shelf/core/status.h>
 #include <shelf/models/hunyuan_dense/weights/model_weights.h>
 #include <shelf/models/inkling2/executor.h>
+#include <shelf/models/muse_glimmer/weights/model_weights.h>
 #include <shelf/models/plamo3/weights/model_weights.h>
 #include <shelf/models/qwen35/weights/model_weights.h>
 #include <shelf/models/qwen35/moe/weights/qwen35moe_model_load.h>
@@ -22,6 +23,7 @@ enum class ModelArchitecture : std::uint8_t {
     Plamo3,
     HunyuanDense,
     Inkling2,
+    MuseGlimmer,
 };
 
 // How the layer's FFN is built. Resolved from the loaded structure (`num_experts`), never
@@ -41,6 +43,7 @@ enum class CheckpointContract : std::uint8_t {
     Plamo3,
     HunyuanDense,
     Inkling2,
+    MuseGlimmer,
 };
 
 struct ModelClassification {
@@ -59,6 +62,7 @@ enum class ModelFamily : std::uint8_t {
     Plamo3,
     HunyuanDense,
     Inkling2,
+    MuseGlimmer,
 };
 
 using LoadedModelWeights = std::variant<
@@ -66,7 +70,8 @@ using LoadedModelWeights = std::variant<
     shelf::qwen35::moe::Qwen35MoeModelWeights,
     shelf::plamo3::ModelWeights,
     shelf::hunyuan_dense::ModelWeights,
-    shelf::inkling2::ModelWeights>;
+    shelf::inkling2::ModelWeights,
+    shelf::muse_glimmer::ModelWeights>;
 
 ModelFamily model_family(const LoadedModelWeights& loaded) noexcept;
 

@@ -1769,7 +1769,8 @@ async def _serve(opts) -> int:
     model_type = config.get("model_type")
     is_plamo = model_type == "plamo3"
     is_hunyuan_dense = model_type == "hunyuan_v1_dense"
-    non_reasoning = is_plamo or is_hunyuan_dense
+    is_muse_glimmer = model_type in ("muse_glimmer", "muse_glimmer_text")
+    non_reasoning = is_plamo or is_hunyuan_dense or is_muse_glimmer
     is_hy4 = model_type == "hy_v4_flash"
     if opts.backbone_tp and (is_hy4 or non_reasoning):
         raise SystemExit("--backbone-tp は Qwen4Exp 用のオプションです")

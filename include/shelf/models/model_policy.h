@@ -24,6 +24,7 @@ enum class ModelClass : std::uint8_t {
     Qwen4Moe,
     Plamo3,
     HunyuanDense,
+    MuseGlimmer,
 };
 
 struct ModelRuntimeRequest {

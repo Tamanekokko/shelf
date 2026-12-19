@@ -678,6 +678,11 @@ add_library(shelf_models STATIC
     src/shelf/models/plamo3/model/megakernel_dispatch.hip
     src/shelf/models/plamo3/model/executor_definition.cpp
     src/shelf/models/plamo3/weights/model_weights.cpp
+    src/shelf/models/muse_glimmer/model/config.cpp
+    src/shelf/models/muse_glimmer/model/lower_to_primitives.cpp
+    src/shelf/models/muse_glimmer/model/executor_definition.cpp
+    src/shelf/models/muse_glimmer/weights/model_weights.cpp
+    src/shelf/models/muse_glimmer/weights/pipeline_stage_model.cpp
     src/shelf/models/model_weights_factory.cpp
     src/shelf/models/model_descriptor.cpp
     src/shelf/models/loaded_model.cpp
