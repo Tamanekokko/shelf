@@ -12,6 +12,7 @@ from .glm4_moe_lite import Glm4MoeLiteModel
 from .glm_moe_dsa import GlmMoeDsaModel
 from .glm5_next import Glm5NextModel
 from .hunyuan_v1_dense import HunYuanDenseV1Model
+from .muse_glimmer import MuseGlimmerModel
 from .hy_v3 import HyV3Model
 from .llama import LlamaModel
 from .ministral3 import Ministral3Model
@@ -51,6 +52,7 @@ ARCHITECTURES = {
         GlmMoeDsaModel,
         Glm5NextModel,
         HunYuanDenseV1Model,
+        MuseGlimmerModel,
         HyV3Model,
         LlamaModel,
         Ministral3Model,
