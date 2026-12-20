@@ -192,14 +192,110 @@ __global__ void rmsnorm_offset_bf16_kernel(
 }
 }
 
+namespace {
+template <uint32_t kThreads, uint32_t kMaxVec>
+__global__ __launch_bounds__(kThreads) void rmsnorm_offset_bf16_vec8_kernel(
+    const __hip_bfloat16* __restrict__ input,
+    const __hip_bfloat16* __restrict__ weight,
+    __hip_bfloat16* __restrict__ output,
+    uint32_t features, uint32_t group, uint32_t in_stride, uint32_t out_stride,
+    bool per_feature, float eps, float offset) {
+    const uint32_t groups = features / group;
+    const uint32_t row = blockIdx.x / groups, g = blockIdx.x % groups;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t vec_n = group >> 3;
+    const uint4* __restrict__ x4 =
+        reinterpret_cast<const uint4*>(input + static_cast<size_t>(row) * in_stride + g * group);
+    const uint4* __restrict__ w4 =
+        reinterpret_cast<const uint4*>(weight + (per_feature ? g * group : 0u));
+    uint4* __restrict__ y4 =
+        reinterpret_cast<uint4*>(output + static_cast<size_t>(row) * out_stride + g * group);
+
+    uint4 xv[kMaxVec];
+    float sum = 0.f;
+#pragma unroll
+    for (uint32_t k = 0u; k < kMaxVec; ++k) {
+        const uint32_t idx = tid + k * kThreads;
+        if (idx < vec_n) {
+            const uint4 v = x4[idx];
+            xv[k] = v;
+            const __hip_bfloat16* xb = reinterpret_cast<const __hip_bfloat16*>(&v);
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                const float f = __bfloat162float(xb[j]);
+                sum += f * f;
+            }
+        }
+    }
+
+    for (uint32_t off = warpSize >> 1; off > 0u; off >>= 1) {
+        sum += __shfl_xor(sum, off, warpSize);
+    }
+    __shared__ float warp_sums[kThreads / 32u];
+    const uint32_t lane = tid % warpSize;
+    const uint32_t warp_id = tid / warpSize;
+    const uint32_t num_warps = kThreads / warpSize;
+    if (lane == 0u) warp_sums[warp_id] = sum;
+    __syncthreads();
+
+    float total = 0.f;
+#pragma unroll
+    for (uint32_t w = 0u; w < (kThreads / 32u); ++w) {
+        if (w < num_warps) total += warp_sums[w];
+    }
+    const float inv = rsqrtf(total / static_cast<float>(group) + eps);
+
+#pragma unroll
+    for (uint32_t k = 0u; k < kMaxVec; ++k) {
+        const uint32_t idx = tid + k * kThreads;
+        if (idx < vec_n) {
+            const uint4 wv = w4[idx];
+            const __hip_bfloat16* xb = reinterpret_cast<const __hip_bfloat16*>(&xv[k]);
+            const __hip_bfloat16* wb = reinterpret_cast<const __hip_bfloat16*>(&wv);
+            uint4 ov;
+            __hip_bfloat16* yb = reinterpret_cast<__hip_bfloat16*>(&ov);
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                const float norm = __bfloat162float(__float2bfloat16(__bfloat162float(xb[j]) * inv));
+                const float scale = __bfloat162float(__float2bfloat16(offset + __bfloat162float(wb[j])));
+                yb[j] = __float2bfloat16(norm * scale);
+            }
+            y4[idx] = ov;
+        }
+    }
+}
+}  // namespace
+
 hipError_t launch_rmsnorm_offset_bf16(
     const void* input, const void* weight, void* output, uint32_t rows,
     uint32_t features, uint32_t group_size, uint32_t input_stride,
     uint32_t output_stride, bool weight_per_feature, float eps, float offset,
     hipStream_t stream, bool small_group) {
     if (!group_size || !features || features % group_size) return hipErrorInvalidValue;
+    const uint32_t blocks = rows * (features / group_size);
+    const uintptr_t in_addr = reinterpret_cast<uintptr_t>(input);
+    const uintptr_t w_addr = reinterpret_cast<uintptr_t>(weight);
+    const uintptr_t out_addr = reinterpret_cast<uintptr_t>(output);
+    const bool aligned16 = ((in_addr | w_addr | out_addr) & 15u) == 0u &&
+                           (group_size & 7u) == 0u &&
+                           (input_stride & 7u) == 0u &&
+                           (output_stride & 7u) == 0u;
+    if (aligned16 && group_size >= 256u && group_size <= 8192u) {
+        if (group_size <= 4096u) {
+            rmsnorm_offset_bf16_vec8_kernel<256u, 2u><<<blocks, 256u, 0, stream>>>(
+                static_cast<const __hip_bfloat16*>(input), static_cast<const __hip_bfloat16*>(weight),
+                static_cast<__hip_bfloat16*>(output), features, group_size, input_stride,
+                output_stride, weight_per_feature, eps, offset);
+        } else {
+            rmsnorm_offset_bf16_vec8_kernel<256u, 4u><<<blocks, 256u, 0, stream>>>(
+                static_cast<const __hip_bfloat16*>(input), static_cast<const __hip_bfloat16*>(weight),
+                static_cast<__hip_bfloat16*>(output), features, group_size, input_stride,
+                output_stride, weight_per_feature, eps, offset);
+        }
+        return hipGetLastError();
+    }
     const uint32_t threads = small_group && group_size == 128u ? 32u : 256u;
-    rmsnorm_offset_bf16_kernel<<<rows * (features / group_size), threads, 0, stream>>>(
+    rmsnorm_offset_bf16_kernel<<<blocks, threads, 0, stream>>>(
         static_cast<const __hip_bfloat16*>(input), static_cast<const __hip_bfloat16*>(weight),
         static_cast<__hip_bfloat16*>(output), features, group_size, input_stride,
         output_stride, weight_per_feature, eps, offset);

@@ -1274,7 +1274,8 @@ Status ComputeSession::initialize_parallel_requests() {
             auto& rank = state.tp_coordinator_->rank(static_cast<std::size_t>(r));
             rank_bindings.push_back(runtime::NgramVerifyRankBinding{
                 &rank.gdn_pool(), &rank.arena(), rank.stream(), rank.device_id(),
-                rank.executor().batch_context_storage.requests.data<runtime::DeviceRequestDescriptor>()});
+                rank.executor().batch_context_storage.requests.data<runtime::DeviceRequestDescriptor>(),
+                rank.executor().qsa_state_pool.get()});
         }
         const Status ngram_bind = state.batcher_->set_ngram_verify(&state.arena(), &rank_bindings);
         if (!ngram_bind.ok()) return ngram_bind;

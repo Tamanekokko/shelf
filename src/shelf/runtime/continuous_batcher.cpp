@@ -1,4 +1,5 @@
 #include <shelf/runtime/continuous_batcher.h>
+#include <shelf/inference/state/qsa_state_pool.h>
 #include <shelf/runtime/gpu_mcu/execution/multi_req_batch_options.h>
 #include <shelf/runtime/logit_bias.h>
 #include <shelf/runtime/tp/tp_argmax.h>
@@ -1807,6 +1808,11 @@ Result<StepResult> ContinuousBatcher::step() {
                 SpecVerifyStateView view;
                 view.gdn_compact = rank.compact;
                 view.gdn_history = gdn_spec_history_view(rank.history, rows);
+                if (rank.qsa_history.qsa.partial != nullptr &&
+                    rank.qsa_history.qsa.counts != nullptr) {
+                    view.qsa_history = rank.qsa_history.qsa;
+                    view.qsa_history.rows = std::min(rows, rank.qsa_history.qsa.rows);
+                }
                 ExecuteBatchOptions options = make_verify_options(
                     view, plan.batch.num_requests == 1u &&
                               (rows == 4u || rows == 8u || rows == 10u || rows == 16u));
@@ -3391,7 +3397,8 @@ Status ContinuousBatcher::ensure_ngram_verify_initialized() {
     std::vector<NgramVerifyRankBinding> bindings = ngram_verify_.bindings;
     if (bindings.empty()) {
         bindings.push_back(NgramVerifyRankBinding{
-            &gdn_pool_, ngram_verify_.arena, stream_, 0});
+            &gdn_pool_, ngram_verify_.arena, stream_, 0, nullptr,
+            executor_.qsa_state_pool.get()});
     }
     ngram_verify_.ranks.reserve(bindings.size());
     for (const NgramVerifyRankBinding& binding : bindings) {
@@ -3402,6 +3409,7 @@ Status ContinuousBatcher::ensure_ngram_verify_initialized() {
         rank.device = binding.device;
         rank.descriptors = binding.descriptors != nullptr ? binding.descriptors :
             executor_.batch_context_storage.requests.data<DeviceRequestDescriptor>();
+        rank.qsa_pool = binding.qsa_pool;
         if (rank.pool != nullptr && rank.pool->num_gdn_states() > 0u &&
             rank.pool->device_view().recurrent_base != nullptr) {
             if (rank.arena == nullptr) {
@@ -3436,6 +3444,27 @@ Status ContinuousBatcher::ensure_ngram_verify_initialized() {
             }
             rank.history = hist.release();
         }
+        if (rank.qsa_pool != nullptr && rank.qsa_pool->device_view().num_qsa_states > 0u) {
+            if (rank.arena == nullptr) {
+                shutdown_ngram_verify();
+                return Status::invalid_state(
+                    "standalone ngram verify requires a bound GPU arena for QSA history",
+                    __FILE__, __LINE__);
+            }
+            auto scope = shelf::gpu::ScopedDevice::create(rank.device);
+            if (!scope.ok()) {
+                shutdown_ngram_verify();
+                return scope.status();
+            }
+            auto qhist = ::shelf::state::create_spec_state_history(
+                *rank.arena, ::shelf::state::SpecStatePools{rank.qsa_pool, nullptr},
+                needed_rows, /*include_qsa_journal=*/false);
+            if (!qhist.ok()) {
+                shutdown_ngram_verify();
+                return qhist.status();
+            }
+            rank.qsa_history = qhist.release();
+        }
         ngram_verify_.ranks.push_back(std::move(rank));
     }
     ngram_verify_.initialized = true;
@@ -3460,7 +3489,8 @@ Status ContinuousBatcher::plan_ngram_round(SchedulePlan& plan,
     const uint32_t configured_k = config_.ngram.num_drafts != 0u ? config_.ngram.num_drafts : 15u;
     if (count >= kNgramDecodeOnlyBatchSize || plan.batch.num_decode_requests != count ||
         active.size() != count ||
-        executor_.config.external_hidden_input || executor_.uses_qsa_state ||
+        executor_.config.external_hidden_input ||
+        (executor_.uses_qsa_state && executor_.qsa_state_pool == nullptr) ||
         executor_.uses_ple_conv_state || configured_k > OnlineNgramProposal::kMaxDraftTokens) {
         return Status::make_ok();
     }
@@ -3567,29 +3597,44 @@ Status ContinuousBatcher::commit_ngram_verify(RuntimeRequest& req, const Schedul
     spec_bound_result(verify, req.max_new_tokens - req.generated_tokens, config_.eos_token_ids);
     const uint32_t accepted = verify.num_accepted_drafts;
     for (const auto& rank : ngram_verify_.ranks) {
-        if (!rank.history.initialized) continue;
+        const bool has_qsa = rank.qsa_pool != nullptr &&
+            rank.qsa_history.qsa.partial != nullptr &&
+            rank.qsa_history.qsa.counts != nullptr;
+        if (!rank.history.initialized && !has_qsa) continue;
         auto scope = shelf::gpu::ScopedDevice::create(rank.device);
         if (!scope.ok()) return scope.status();
-        const int32_t* replay = nullptr;
-        if (!walk.rows.empty()) {
-            const auto err = hipMemcpy(rank.tree->replay.data(), walk.rows.data(),
-                (accepted + 1u) * sizeof(int32_t), hipMemcpyHostToDevice);
-            if (err != hipSuccess) return Status::hip_error("ngram tree replay",
-                hipGetErrorString(err), __FILE__, __LINE__);
-            replay = rank.tree->replay.data();
+        if (rank.history.initialized) {
+            const int32_t* replay = nullptr;
+            if (!walk.rows.empty()) {
+                const auto err = hipMemcpy(rank.tree->replay.data(), walk.rows.data(),
+                    (accepted + 1u) * sizeof(int32_t), hipMemcpyHostToDevice);
+                if (err != hipSuccess) return Status::hip_error("ngram tree replay",
+                    hipGetErrorString(err), __FILE__, __LINE__);
+                replay = rank.tree->replay.data();
+            }
+            const char* fp32_env = std::getenv("SHELF_GDN_VERIFY_FP32");
+            const bool verify_fp32 = fp32_env == nullptr || fp32_env[0] == '\0' || fp32_env[0] != '0';
+            const bool exact_replay = replay != nullptr || !kernel::gdn_recurrence_lossy_enabled() ||
+                (verify_fp32 && k + 1u <= 32u) ||
+                (env_flag_set("SHELF_GDN_VERIFY_CHUNKED_EXACT") &&
+                 (std::getenv("SHELF_GDN_VERIFY_CHUNKED") == nullptr || env_flag_set("SHELF_GDN_VERIFY_CHUNKED")));
+            st = commit_gdn_compact_log(*rank.pool, req.sequence.slot, rank.compact,
+                rank.descriptors + request_index, accepted + 1u, rank.key_heads, rank.stream, replay, k + 1u, exact_replay);
+            if (!st.ok()) return st;
+            if (accepted < k) {
+                st = restore_gdn_spec_conv(*rank.pool, req.sequence.slot, rank.history,
+                                              scheduled.token_begin + (replay ? walk.rows[accepted] : accepted), rank.stream);
+                if (!st.ok()) return st;
+            }
         }
-        const char* fp32_env = std::getenv("SHELF_GDN_VERIFY_FP32");
-        const bool verify_fp32 = fp32_env == nullptr || fp32_env[0] == '\0' || fp32_env[0] != '0';
-        const bool exact_replay = replay != nullptr || !kernel::gdn_recurrence_lossy_enabled() ||
-            (verify_fp32 && k + 1u <= 32u) ||
-            (env_flag_set("SHELF_GDN_VERIFY_CHUNKED_EXACT") &&
-             (std::getenv("SHELF_GDN_VERIFY_CHUNKED") == nullptr || env_flag_set("SHELF_GDN_VERIFY_CHUNKED")));
-        st = commit_gdn_compact_log(*rank.pool, req.sequence.slot, rank.compact,
-            rank.descriptors + request_index, accepted + 1u, rank.key_heads, rank.stream, replay, k + 1u, exact_replay);
-        if (!st.ok()) return st;
-        if (accepted < k) {
-            st = restore_gdn_spec_conv(*rank.pool, req.sequence.slot, rank.history,
-                                          scheduled.token_begin + (replay ? walk.rows[accepted] : accepted), rank.stream);
+        if (has_qsa && accepted < k) {
+            const uint32_t qsa_row = scheduled.token_begin + accepted + 1u;
+            if (qsa_row >= rank.qsa_history.qsa.rows) {
+                return Status::invalid_state("ngram verify exceeds QSA spec history rows",
+                                             __FILE__, __LINE__);
+            }
+            st = ::shelf::state::restore_qsa_spec_state(
+                *rank.qsa_pool, req.sequence.slot, rank.qsa_history.qsa, qsa_row, rank.stream);
             if (!st.ok()) return st;
         }
     }

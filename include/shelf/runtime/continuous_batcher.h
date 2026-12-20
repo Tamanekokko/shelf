@@ -1,4 +1,5 @@
 #pragma once
+#include <shelf/inference/state/spec_state_history.h>
 
 #include <shelf/runtime/runtime_request.h>
 #include <shelf/runtime/scheduling_types.h>
@@ -48,6 +49,7 @@ struct NgramVerifyRankBinding {
     hipStream_t stream = nullptr;
     int device = 0;
     const DeviceRequestDescriptor* descriptors = nullptr;
+    ::shelf::state::QsaKeyStatePool* qsa_pool = nullptr;
 };
 
 
@@ -277,6 +279,8 @@ class ContinuousBatcher {
         int device = 0;
         GdnSpecHistory history{};
         GdnCompactLogDeviceView compact{};
+        ::shelf::state::QsaKeyStatePool* qsa_pool = nullptr;
+        ::shelf::state::SpecStateHistory qsa_history{};
         NgramTreeMetadata* tree = nullptr;
         const DeviceRequestDescriptor* descriptors = nullptr;
         uint32_t key_heads = 0u;
