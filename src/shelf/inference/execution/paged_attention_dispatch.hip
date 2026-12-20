@@ -280,6 +280,7 @@ Result<PagedAttentionResolvedArgs> resolve_paged_attention_args(
     c.elems_per_page = epp;
     c.elems_per_layer = epl;
     c.scale = b.scalar_a;
+    c.sliding_window = b.flags;
     if (b.input_count == 2u && !ctx.block_mask_all_ones) {
         if (b.rotary_dim == 0u || (b.rotary_dim & (b.rotary_dim - 1u)) != 0u)
             return Status::invalid_state(
@@ -397,14 +398,21 @@ PagedAttentionPlan plan_paged_attention(
             (visible + ::shelf::kernel::kRotG4PrefillKvBlockTokens - 1u) /
             ::shelf::kernel::kRotG4PrefillKvBlockTokens);
     }
+    const bool bf16_hd128_q16_split =
+        args.kv_dtype == ::shelf::kernel::KVCacheDType::BF16 &&
+        args.common.head_dim == 128u &&
+        args.common.q_heads == args.common.kv_heads * 16u;
     if (args.common.block_mask != nullptr &&
         args.common.rows < kMaskedPrefillMinRows) {
         plan.use_prefill = false;
-        plan.splits = 1u;
-        return plan;
+        if (!bf16_hd128_q16_split) {
+            plan.splits = 1u;
+            return plan;
+        }
     }
     const auto& c = args.common;
-    if (!plan.use_prefill && ctx.num_requests == 1u && ctx.num_verify_requests == 1u &&
+    if (!plan.use_prefill && c.sliding_window == 0u &&
+        ctx.num_requests == 1u && ctx.num_verify_requests == 1u &&
         ::shelf::kernel::paged_verify_geometry(c) &&
         ctx.spec.max_visible_tokens >= kPagedAttentionSplitMinVisible &&
         ctx.decode_attn_partials != nullptr) {
@@ -434,18 +442,23 @@ PagedAttentionPlan plan_paged_attention(
             s >>= 1u;
         }
     }
+    const uint32_t split_min_visible =
+        bf16_hd128_q16_split ? 256u : kPagedAttentionSplitMinVisible;
     if (!plan.use_prefill
         && args.common.tree_anc_offsets == nullptr
         && ctx.decode_attn_partials != nullptr
-        && ctx.spec.max_visible_tokens >= kPagedAttentionSplitMinVisible
-        && args.common.head_dim == ::shelf::kernel::kPagedAttentionHeadLimit
+        && ctx.spec.max_visible_tokens >= split_min_visible
+        && (args.common.head_dim == ::shelf::kernel::kPagedAttentionHeadLimit ||
+            bf16_hd128_q16_split)
         && args.common.q_heads % args.common.kv_heads == 0u
         && split_capability(args)) {
         const uint32_t q_per_kv = args.common.q_heads / args.common.kv_heads;
+        const uint32_t stride_elems =
+            bf16_hd128_q16_split ? 128u : ::shelf::kernel::kPagedAttentionHeadLimit;
         const uint32_t s = 16u;
         const uint64_t need =
             static_cast<uint64_t>(split_rows) * args.common.kv_heads * s
-            * q_per_kv * (2u + ::shelf::kernel::kPagedAttentionHeadLimit) * 4u;
+            * q_per_kv * (2u + stride_elems) * 4u;
         if (need <= ctx.decode_attn_partial_bytes)
             plan.splits = s;
     }
@@ -1374,8 +1387,14 @@ Result<OptimizedLaunchResult> try_launch_paged_attention(
     if (dispatch_index >= program.dispatches.size())
         return OptimizedLaunchResult{OptimizedLaunchKind::NotApplicable};
     const auto& b = program.dispatches[dispatch_index];
-    if (b.flags > 0u && ctx.spec.max_visible_tokens > b.flags)
-        return OptimizedLaunchResult{OptimizedLaunchKind::NotApplicable};
+    if (b.flags > 0u && ctx.spec.max_visible_tokens > b.flags) {
+        const bool sliding_supported =
+            static_cast<::shelf::kernel::KVCacheDType>(ctx.model_state.kv_dtype) ==
+                ::shelf::kernel::KVCacheDType::BF16 &&
+            b.group_size == 128u;
+        if (!sliding_supported)
+            return OptimizedLaunchResult{OptimizedLaunchKind::NotApplicable};
+    }
     const bool has_mask = b.input_count == 2u && !ctx.block_mask_all_ones;
     const bool has_tree = ctx.spec.tree_anc_offsets != nullptr ||
                           ctx.spec.tree_anc_positions != nullptr ||

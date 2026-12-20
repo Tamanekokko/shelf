@@ -31,7 +31,7 @@ inline constexpr uint64_t rotg4_prefill_splitkv_scratch_bytes(
 // kernels are separate instantiations: planning splits for a dtype that has no instantiation
 // makes the launch fail with hipErrorInvalidValue instead of falling back.
 inline constexpr bool paged_attention_bf16_split_supports(uint32_t q_per_kv) {
-    return q_per_kv == 4u || q_per_kv == 6u || q_per_kv == 8u;
+    return q_per_kv == 4u || q_per_kv == 6u || q_per_kv == 8u || q_per_kv == 16u;
 }
 
 inline constexpr bool paged_attention_fp8_split_supports(uint32_t q_per_kv) {
@@ -113,6 +113,7 @@ struct PagedAttentionCommonArgs {
     uint32_t mask_stride = 0;
     uint32_t mask_blocks = 0;
     uint32_t mask_block_shift = 0;
+    uint32_t sliding_window = 0;
 };
 
 struct PagedAttentionBf16Args {
@@ -152,6 +153,7 @@ static_assert(offsetof(PagedAttentionCommonArgs, block_mask) == 144);
 static_assert(offsetof(PagedAttentionCommonArgs, mask_stride) == 152);
 static_assert(offsetof(PagedAttentionCommonArgs, mask_blocks) == 156);
 static_assert(offsetof(PagedAttentionCommonArgs, mask_block_shift) == 160);
+static_assert(offsetof(PagedAttentionCommonArgs, sliding_window) == 164);
 static_assert(sizeof(PagedAttentionBf16Args) == 184);
 static_assert(alignof(PagedAttentionBf16Args) == 8);
 static_assert(offsetof(PagedAttentionBf16Args, k_pool) == 168);

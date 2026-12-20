@@ -184,6 +184,7 @@ struct PrefillSharedBase {
     uint32_t vis[kTileRows];
     uint32_t rows_here;
     uint32_t visible_max;
+    uint32_t start_page;
     uint32_t page_count;
     uint32_t invalid;
     const uint32_t* block_table;
@@ -278,6 +279,17 @@ void attention_paged_prefill_bf16_body(
         }
         if (valid == 0u) s.invalid = 1u;
         s.visible_max = vis_max;
+        uint32_t start_page = 0u;
+        if (valid != 0u && kMode == 0u && a.sliding_window > 0u) {
+            uint32_t min_vis = a.row_positions[row0] + 1u;
+            for (uint32_t i = 1u; i < rows; ++i) {
+                const uint32_t v = a.row_positions[row0 + i] + 1u;
+                if (v < min_vis) min_vis = v;
+            }
+            if (min_vis > a.sliding_window)
+                start_page = (min_vis - a.sliding_window) / kPageTokens;
+        }
+        s.start_page = start_page;
         if constexpr (kMode == 3u) {
             const uint32_t block_end = min(
                 vis_max, kv_block_start + kRotG4PrefillKvBlockTokens);
@@ -381,7 +393,7 @@ void attention_paged_prefill_bf16_body(
     const uint64_t head_off = static_cast<uint64_t>(kv_head) * kHeadDim;
     uint32_t vbuf_toggle = 0u;
 
-    for (uint32_t page_index = 0u; page_index < page_count; ++page_index) {
+    for (uint32_t page_index = s.start_page; page_index < page_count; ++page_index) {
         const uint32_t page = kMode == 3u ? page_index : block_table[page_index];
         if constexpr (kMode != 3u) {
             if (page >= a.num_pages) {
@@ -540,13 +552,16 @@ void attention_paged_prefill_bf16_body(
                     sb += s.s_part[pmt][kh][rr][tb];
                 }
                 const uint32_t visr = s.vis[r];
+                const uint32_t win_start =
+                    (a.sliding_window > 0u && visr > a.sliding_window)
+                        ? (visr - a.sliding_window) : 0u;
                 const uint32_t tok_a = page_start + ta;
                 const uint32_t tok_b = page_start + tb;
                 const uint32_t mask_row = row0 + r;
-                const bool va = tok_a < visr &&
+                const bool va = tok_a >= win_start && tok_a < visr &&
                     paged_token_visible(a.block_mask, a.mask_stride, a.mask_blocks,
                                         a.mask_block_shift, mask_row, tok_a);
-                const bool vb = tok_b < visr &&
+                const bool vb = tok_b >= win_start && tok_b < visr &&
                     paged_token_visible(a.block_mask, a.mask_stride, a.mask_blocks,
                                         a.mask_block_shift, mask_row, tok_b);
                 sa = va ? sa * scale : -FLT_MAX;
