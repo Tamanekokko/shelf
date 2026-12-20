@@ -36,13 +36,47 @@ bool uses_exl3_linear(const ModelWeights& w) noexcept {
     return false;
 }
 
+shelf::weights::Exl3LinearShape exl3_linear_shape(const ModelWeights& w) noexcept {
+    shelf::weights::Exl3LinearShape shape;
+    shelf::weights::note_exl3_linear(w.lm_head, shape);
+    for (const auto& l : w.layers) {
+        for (const auto* m : {&l.q_proj, &l.k_proj, &l.v_proj, &l.o_proj,
+                              &l.attn_gate_proj, &l.mlp_gate_proj, &l.mlp_up_proj, &l.mlp_down_proj}) {
+            shelf::weights::note_exl3_linear(*m, shape);
+        }
+    }
+    return shape;
+}
+
 Result<ModelWeights> load_weights(
     const std::string& dir,
     const Config& cfg,
     gpu::GpuArena& arena,
     hipStream_t stream,
     bool verify_payload_crc,
-    const shelf::runtime::PipelineStage& stage) {
+    const shelf::runtime::PipelineStage& stage,
+    std::uint32_t tp_size,
+    std::uint32_t tp_rank,
+    bool vocab_parallel_lm_head) {
+    if (tp_size == 0u || tp_rank >= tp_size) {
+        return Status::invalid_argument("muse_glimmer: invalid tp_size or tp_rank", __FILE__, __LINE__);
+    }
+    const bool tp_active = tp_size > 1u;
+    if (tp_active) {
+        if ((cfg.num_attention_heads % tp_size) != 0u ||
+            (cfg.num_key_value_heads % tp_size) != 0u ||
+            (cfg.intermediate_size % tp_size) != 0u) {
+            return Status::unsupported(
+                "muse_glimmer: TP requires attention heads, kv heads, and intermediate_size divisible by tp_size",
+                __FILE__, __LINE__);
+        }
+        if (vocab_parallel_lm_head && (cfg.vocab_size % tp_size) != 0u) {
+            vocab_parallel_lm_head = false;
+        }
+    } else {
+        vocab_parallel_lm_head = false;
+    }
+
     auto store_res = WeightStore::open(dir, verify_payload_crc);
     if (!store_res.ok()) return store_res.status();
     const WeightStore store = store_res.release();
@@ -121,9 +155,16 @@ Result<ModelWeights> load_weights(
         }
     }
 
-    auto load_mat = [&](const std::string& name, shelf::weights::MatrixWeight& dst) -> Status {
+    auto load_mat = [&](const std::string& name,
+                        shelf::weights::MatrixWeight& dst,
+                        shelf::weights::PartitionAxis axis = shelf::weights::PartitionAxis::Replicated) -> Status {
         MatrixLoadRequest req;
         req.logical_name = name;
+        if (tp_active && axis != shelf::weights::PartitionAxis::Replicated) {
+            req.shard.axis = axis;
+            req.shard.rank = tp_rank;
+            req.shard.world_size = tp_size;
+        }
         auto r = store.load_matrix(req, arena, nullptr, stream);
         if (!r.ok()) return r.status();
         dst = r.release();
@@ -138,6 +179,9 @@ Result<ModelWeights> load_weights(
 
     ModelWeights w;
     w.stage = stage;
+    w.tp_size = tp_size;
+    w.tp_rank = tp_rank;
+    w.vocab_parallel_lm_head = vocab_parallel_lm_head;
     auto z_h = alloc_zero_bf16(cfg.hidden_size, arena, stream);
     if (!z_h.ok()) return z_h.status();
     w.unweighted_hidden_zero = z_h.release();
@@ -150,7 +194,10 @@ Result<ModelWeights> load_weights(
         if (!st.ok()) return st;
     }
     if (last_stage) {
-        st = load_mat("lm_head.weight", w.lm_head);
+        const auto lm_axis = vocab_parallel_lm_head
+            ? shelf::weights::PartitionAxis::VocabRowParallel
+            : shelf::weights::PartitionAxis::Replicated;
+        st = load_mat("lm_head.weight", w.lm_head, lm_axis);
         if (!st.ok()) return st;
         st = load_vec(base + "norm.weight", w.final_norm);
         if (!st.ok()) return st;
@@ -167,16 +214,22 @@ Result<ModelWeights> load_weights(
             st = load_vec(p + item.first, *item.second);
             if (!st.ok()) return st;
         }
-        for (const auto& item : std::initializer_list<std::pair<const char*, shelf::weights::MatrixWeight*>>{
-                 {"self_attn.q_proj.weight", &l.q_proj},
-                 {"self_attn.k_proj.weight", &l.k_proj},
-                 {"self_attn.v_proj.weight", &l.v_proj},
-                 {"self_attn.o_proj.weight", &l.o_proj},
-                 {"self_attn.gate_proj.weight", &l.attn_gate_proj},
-                 {"mlp.gate_proj.weight", &l.mlp_gate_proj},
-                 {"mlp.up_proj.weight", &l.mlp_up_proj},
-                 {"mlp.down_proj.weight", &l.mlp_down_proj}}) {
-            st = load_mat(p + item.first, *item.second);
+        using shelf::weights::PartitionAxis;
+        struct MatEntry {
+            const char* suffix;
+            shelf::weights::MatrixWeight* dst;
+            PartitionAxis axis;
+        };
+        for (const auto& item : std::initializer_list<MatEntry>{
+                 {"self_attn.q_proj.weight", &l.q_proj, PartitionAxis::ColParallel},
+                 {"self_attn.k_proj.weight", &l.k_proj, PartitionAxis::ColParallel},
+                 {"self_attn.v_proj.weight", &l.v_proj, PartitionAxis::ColParallel},
+                 {"self_attn.o_proj.weight", &l.o_proj, PartitionAxis::RowParallel},
+                 {"self_attn.gate_proj.weight", &l.attn_gate_proj, PartitionAxis::ColParallel},
+                 {"mlp.gate_proj.weight", &l.mlp_gate_proj, PartitionAxis::ColParallel},
+                 {"mlp.up_proj.weight", &l.mlp_up_proj, PartitionAxis::ColParallel},
+                 {"mlp.down_proj.weight", &l.mlp_down_proj, PartitionAxis::RowParallel}}) {
+            st = load_mat(p + item.suffix, *item.dst, item.axis);
             if (!st.ok()) return st;
         }
     }

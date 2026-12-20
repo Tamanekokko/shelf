@@ -17,6 +17,7 @@ constexpr uint32_t kMeasuredMaxRows = kOptimizedMaxRows;
 
 constexpr KvAppendRule kKvAppendRules[] = {
     { ::shelf::kernel::KVCacheDType::BF16, 1, 128, 16, 1, kMeasuredMaxRows },
+    { ::shelf::kernel::KVCacheDType::BF16, 2, 128, 16, 1, kMeasuredMaxRows },
     { ::shelf::kernel::KVCacheDType::BF16, 4, 128, 16, 1, kMeasuredMaxRows },
     { ::shelf::kernel::KVCacheDType::BF16, 8, 128, 16, 1, kMeasuredMaxRows },
     { ::shelf::kernel::KVCacheDType::ROTG4, 4, 256, 16, 1, kMeasuredMaxRows },

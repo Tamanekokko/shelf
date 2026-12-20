@@ -115,6 +115,15 @@ constexpr Rule kRules[] = {
     {ElementwiseProfile::SplitBf16InterleavedHeads, 1024u, 256u, 1u, kOptimizedMaxRows},
     {ElementwiseProfile::SigmoidBf16ToF32, 1536u, 0u, 1u, kOptimizedMaxRows},
     {ElementwiseProfile::SigmoidBf16ToF32, 1024u, 0u, 1u, kOptimizedMaxRows},
+    // MuseGlimmer (single/PP and TP=2): hidden 6656, q 4096/2048, mlp 19968/9984, vocab 202048.
+    {ElementwiseProfile::ResidualBf16, 6656u, 0u, 1u, kOptimizedMaxRows},
+    {ElementwiseProfile::SigmoidBf16, 2048u, 0u, 1u, kOptimizedMaxRows},
+    {ElementwiseProfile::SigmoidBf16, 4096u, 0u, 1u, kOptimizedMaxRows},
+    {ElementwiseProfile::MulBf16, 2048u, 0u, 1u, kOptimizedMaxRows},
+    {ElementwiseProfile::MulBf16, 4096u, 0u, 1u, kOptimizedMaxRows},
+    {ElementwiseProfile::SwigluBf16, 9984u, 0u, 1u, kOptimizedMaxRows},
+    {ElementwiseProfile::SwigluBf16, 19968u, 0u, 1u, kOptimizedMaxRows},
+    {ElementwiseProfile::ScaleBf16ToF32, 202048u, 0u, 1u, kOptimizedMaxRows},
 };
 
 }  // namespace

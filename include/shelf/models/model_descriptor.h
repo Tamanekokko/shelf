@@ -45,6 +45,10 @@ using Qwen4ExpLoopedAdapterWeights = ::shelf::qwen4::Qwen4LoopedAdapterWeights;
 namespace shelf::qwen4::moe {
 class Qwen4MoeModel;
 }
+namespace shelf::muse_glimmer {
+struct Config;
+struct ModelWeights;
+}
 namespace shelf::runtime {
 struct TpCoordinatorConfig;
 }
@@ -252,5 +256,7 @@ std::unique_ptr<IModelInstance> borrow_model_instance(const shelf::qwen35::Qwen3
 std::unique_ptr<IModelInstance> borrow_model_instance(const shelf::qwen35::moe::Qwen35MoeModel& model);
 std::unique_ptr<IModelInstance> borrow_model_instance(const shelf::qwen4::exp::Qwen4ExpModel& model);
 std::unique_ptr<IModelInstance> borrow_model_instance(const shelf::qwen4::moe::Qwen4MoeModel& model);
+std::unique_ptr<IModelInstance> borrow_model_instance(const shelf::muse_glimmer::Config& config,
+                                                      const shelf::muse_glimmer::ModelWeights& weights);
 
 }

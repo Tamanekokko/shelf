@@ -28,6 +28,7 @@ Result<shelf::runtime::ModelDefinition> build_model_definition(
     }
     input.lowered = lowered.release();
 
+    const std::uint32_t tp_size = weights.tp_size == 0u ? 1u : weights.tp_size;
     auto& resolved = definition.config;
     resolved = executor_config;
     resolved.exl3_linear_shape = exl3_linear_shape;
@@ -41,7 +42,7 @@ Result<shelf::runtime::ModelDefinition> build_model_definition(
     resolved.rope.rotary_dim = static_cast<std::uint32_t>(config.head_dim);
     resolved.rope.legacy_theta = static_cast<float>(config.rope_theta);
     resolved.kv.head_dim = static_cast<std::uint32_t>(config.head_dim);
-    resolved.kv.kv_heads = static_cast<std::uint32_t>(config.num_key_value_heads);
+    resolved.kv.kv_heads = static_cast<std::uint32_t>(config.num_key_value_heads / tp_size);
     resolved.kv.num_attention_layers = local_layers;
     resolved.stop_tokens = {static_cast<std::int32_t>(config.eos_token_id)};
     return definition;

@@ -53,10 +53,14 @@ public:
     std::uint64_t host_pinned_bytes() const override { return 0; }
     std::size_t token_row_ffn_size() const override { return config_.intermediate_size; }
     bool uses_exl3_linear() const override { return ::shelf::muse_glimmer::uses_exl3_linear(weights_); }
+    shelf::weights::Exl3LinearShape exl3_linear_shape() const {
+        return ::shelf::muse_glimmer::exl3_linear_shape(weights_);
+    }
 
     Result<::shelf::runtime::ModelDefinition> build_model_definition(
         const ::shelf::runtime::ExecutorConfig& config) const override {
-        return ::shelf::muse_glimmer::build_model_definition(config_, weights_, config);
+        return ::shelf::muse_glimmer::build_model_definition(
+            config_, weights_, config, exl3_linear_shape());
     }
 
 private:

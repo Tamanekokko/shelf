@@ -25,11 +25,24 @@ Result<::shelf::runtime::LoweredPrimitives> lower_to_primitives(
     const bool first_stage = !stage_enabled || w.stage.first();
     const bool last_stage = !stage_enabled || w.stage.last(static_cast<uint32_t>(c.num_hidden_layers));
 
+    const uint32_t tp_size = w.tp_size == 0u ? 1u : w.tp_size;
+    const uint32_t tp_rank = w.tp_rank;
+    const bool tp_active = tp_size > 1u;
+    if (tp_active &&
+        (c.num_attention_heads % tp_size != 0u ||
+         c.num_key_value_heads % tp_size != 0u ||
+         c.intermediate_size % tp_size != 0u ||
+         tp_rank >= tp_size)) {
+        return Status::invalid_argument("muse_glimmer: invalid TP lowering geometry", __FILE__, __LINE__);
+    }
+
+    const uint32_t local_q_heads = static_cast<uint32_t>(c.num_attention_heads / tp_size);
+    const uint32_t local_kv_heads = static_cast<uint32_t>(c.num_key_value_heads / tp_size);
     const uint32_t h = static_cast<uint32_t>(c.hidden_size);
     const uint32_t d = static_cast<uint32_t>(c.head_dim);
-    const uint32_t q = static_cast<uint32_t>(c.num_attention_heads * c.head_dim);
-    const uint32_t kv = static_cast<uint32_t>(c.num_key_value_heads * c.head_dim);
-    const uint32_t f = static_cast<uint32_t>(c.intermediate_size);
+    const uint32_t q = local_q_heads * d;
+    const uint32_t kv = local_kv_heads * d;
+    const uint32_t f = static_cast<uint32_t>(c.intermediate_size / tp_size);
 
     ::shelf::runtime::LoweredPrimitives lowered;
     auto& pg = lowered.graph;
@@ -90,8 +103,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_to_primitives(
         pg.external_inputs.push_back(x);
     }
 
-    const RT::AttentionShapeKey attn{static_cast<uint32_t>(c.num_attention_heads),
-                                     static_cast<uint32_t>(c.num_key_value_heads), d, d};
+    const RT::AttentionShapeKey attn{local_q_heads, local_kv_heads, d, d};
     const float attn_scale = static_cast<float>(c.qk_scale_factor / std::sqrt(static_cast<double>(d)));
     const float rms_eps = static_cast<float>(c.rms_norm_eps);
     const float post_eps = static_cast<float>(c.post_norm_eps);
@@ -143,6 +155,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_to_primitives(
 
         auto out = em.linear(l.o_proj, weight(l.o_proj), gated);
         pg.nodes.back().debug_name = p + "o_proj";
+        if (tp_active) pg.nodes.back().tp_combine = 1;
         out = norm_p(out, h, h, param(l.post_attention_layernorm), 1.0f, post_eps, p + "post_attn_norm");
         auto ar = residual(x, out, p + "attn_residual");
 
@@ -156,6 +169,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_to_primitives(
         pg.nodes.back().debug_name = p + "mlp_swiglu";
         auto md = em.linear(l.mlp_down_proj, weight(l.mlp_down_proj), sw);
         pg.nodes.back().debug_name = p + "mlp_down";
+        if (tp_active) pg.nodes.back().tp_combine = 1;
         md = norm_p(md, h, h, param(l.post_feedforward_layernorm), 1.0f, post_eps, p + "post_ffn_norm");
         x = residual(ar, md, p + "output");
         lowered.layer_output_values.emplace_back(i, x);
@@ -172,18 +186,38 @@ Result<::shelf::runtime::LoweredPrimitives> lower_to_primitives(
 
     auto normalized = norm_p(selected, h, h, param(w.final_norm), 0.0f, rms_eps,
                              "final_norm", RT::ValueRowDomain::OUTPUT_ROWS);
-    auto logits_bf16 = em.linear(w.lm_head, weight(w.lm_head), normalized);
-    pg.nodes.back().debug_name = "logits_bf16";
+    const uint32_t lm_idx = weight(w.lm_head);
+    const uint32_t global_vocab = static_cast<uint32_t>(c.vocab_size);
+    const bool vocab_parallel = tp_active && w.vocab_parallel_lm_head &&
+                                w.lm_head.rows * tp_size == global_vocab;
+    const uint32_t out_vocab = vocab_parallel ? global_vocab : w.lm_head.rows;
+    RT::ValueId logits_bf16{0};
+    if (vocab_parallel) {
+        logits_bf16 = em.value(out_vocab, RT::ValueDType::BF16, RT::ValueRowDomain::OUTPUT_ROWS);
+        RT::LinearNode ln;
+        ln.shape = RT::MatrixwiseShapeKey{w.lm_head.rows, w.lm_head.cols};
+        ln.weight_index = lm_idx;
+        ln.out_dtype = RT::ValueDType::BF16;
+        em.emit(RT::PrimitiveNode{ln}, {normalized}, {logits_bf16});
+        pg.nodes.back().debug_name = "logits_bf16";
+        pg.nodes.back().tp_combine = 1;
+        pg.nodes.back().tp_combine_local_cols = w.lm_head.rows;
+        lowered.weights[lm_idx].output_col_offset = tp_rank * w.lm_head.rows;
+        lowered.weights[lm_idx].output_col_total = out_vocab;
+    } else {
+        logits_bf16 = em.linear(w.lm_head, lm_idx, normalized);
+        pg.nodes.back().debug_name = "logits_bf16";
+    }
 
-    auto logits = em.value(w.lm_head.rows, RT::ValueDType::F32, RT::ValueRowDomain::OUTPUT_ROWS);
-    RT::ScaleNode sc{RT::RowwiseShapeKey{w.lm_head.rows},
+    auto logits = em.value(out_vocab, RT::ValueDType::F32, RT::ValueRowDomain::OUTPUT_ROWS);
+    RT::ScaleNode sc{RT::RowwiseShapeKey{out_vocab},
                      static_cast<float>(c.output_multiplier),
                      static_cast<float>(c.final_logit_softcapping)};
     em.emit(RT::PrimitiveNode{sc}, {logits_bf16}, {logits});
     pg.nodes.back().debug_name = "logits";
 
     auto sampled = em.value(1, RT::ValueDType::I32, RT::ValueRowDomain::OUTPUT_ROWS);
-    em.emit(RT::PrimitiveNode{RT::SamplingNode{w.lm_head.rows}}, {logits}, {sampled});
+    em.emit(RT::PrimitiveNode{RT::SamplingNode{out_vocab}}, {logits}, {sampled});
     pg.nodes.back().debug_name = "sampled";
 
     pg.external_outputs = {selected, logits, sampled, x};

@@ -66,7 +66,8 @@ Result<TpGroup> TpGroup::create(const q35r::TpCoordinatorConfig& config_in) {
         return Status::invalid_state("tp rank 0 built no model", __FILE__, __LINE__);
     }
     if (model->qwen4moe_model() == nullptr && model->qwen4exp_model() == nullptr &&
-        model->grouped_model() == nullptr && model->dense_model() == nullptr) {
+        model->grouped_model() == nullptr && model->dense_model() == nullptr &&
+        (model->muse_glimmer_config() == nullptr || model->muse_glimmer_weights() == nullptr)) {
         return Status::invalid_state("tp rank 0's model names no family", __FILE__, __LINE__);
     }
     group.model_.emplace(LoadedModel::borrow_rank_model(*model));

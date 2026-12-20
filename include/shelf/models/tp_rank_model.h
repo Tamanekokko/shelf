@@ -22,6 +22,10 @@ namespace moe {
 class Qwen4MoeModel;
 }  // namespace moe
 }  // namespace qwen4
+namespace muse_glimmer {
+struct Config;
+struct ModelWeights;
+}  // namespace muse_glimmer
 }  // namespace shelf
 
 namespace shelf::models {
@@ -34,6 +38,8 @@ public:
     virtual const shelf::qwen35::moe::Qwen35MoeModel* grouped_model() const { return nullptr; }
     virtual const shelf::qwen4::exp::Qwen4ExpModel* qwen4exp_model() const { return nullptr; }
     virtual const shelf::qwen4::moe::Qwen4MoeModel* qwen4moe_model() const { return nullptr; }
+    virtual const shelf::muse_glimmer::Config* muse_glimmer_config() const { return nullptr; }
+    virtual const shelf::muse_glimmer::ModelWeights* muse_glimmer_weights() const { return nullptr; }
 };
 
 inline const TpRankModel* as_model_tp_rank(const shelf::runtime::TpRankModel* model) {

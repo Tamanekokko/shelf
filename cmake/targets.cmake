@@ -683,6 +683,7 @@ add_library(shelf_models STATIC
     src/shelf/models/muse_glimmer/model/executor_definition.cpp
     src/shelf/models/muse_glimmer/weights/model_weights.cpp
     src/shelf/models/muse_glimmer/weights/pipeline_stage_model.cpp
+    src/shelf/models/muse_glimmer/weights/tp_rank_model.cpp
     src/shelf/models/model_weights_factory.cpp
     src/shelf/models/model_descriptor.cpp
     src/shelf/models/loaded_model.cpp

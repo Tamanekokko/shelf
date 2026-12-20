@@ -35,9 +35,13 @@ struct ModelWeights {
     gpu::Tensor unweighted_head_zero;
     std::vector<LayerWeights> layers;
     shelf::runtime::PipelineStage stage;
+    std::uint32_t tp_size = 1u;
+    std::uint32_t tp_rank = 0u;
+    bool vocab_parallel_lm_head = false;
 };
 
 bool uses_exl3_linear(const ModelWeights& weights) noexcept;
+shelf::weights::Exl3LinearShape exl3_linear_shape(const ModelWeights& weights) noexcept;
 
 Result<ModelWeights> load_weights(
     const std::string& model_dir,
@@ -45,6 +49,9 @@ Result<ModelWeights> load_weights(
     gpu::GpuArena& arena,
     hipStream_t stream,
     bool verify_payload_crc = false,
-    const shelf::runtime::PipelineStage& stage = {});
+    const shelf::runtime::PipelineStage& stage = {},
+    std::uint32_t tp_size = 1u,
+    std::uint32_t tp_rank = 0u,
+    bool vocab_parallel_lm_head = true);
 
 }  // namespace shelf::muse_glimmer
