@@ -11,6 +11,7 @@
 #include <shelf/models/loaded_model.h>
 #include <shelf/models/model_descriptor.h>
 #include <shelf/models/model_policy.h>
+#include <shelf/models/muse_glimmer/model/config.h>
 #include <shelf/models/pipeline_stage_model.h>
 #include <shelf/models/private_target_weights.h>
 #include <shelf/models/tp_rank_model.h>
@@ -875,13 +876,20 @@ std::size_t ComputeSession::mtp_batch_requests(uint32_t num_drafts) const {
 
 Status ComputeSession::initialize_pipeline_parallel() {
     Impl& state = *impl_;
-    auto config_result = qwen_hybrid::read_qwen_hybrid_config(state.config_.model_dir);
-    if (!config_result.ok()) return config_result.status();
-    const qwen_hybrid::QwenHybridConfig& text_config = config_result.value();
+    std::uint32_t num_hidden_layers = 0;
+    if (state.config_.resolved.model_class == models::ModelClass::MuseGlimmer) {
+        auto cfg_res = muse_glimmer::read_config(state.config_.model_dir);
+        if (!cfg_res.ok()) return cfg_res.status();
+        num_hidden_layers = static_cast<std::uint32_t>(cfg_res.value().num_hidden_layers);
+    } else {
+        auto config_result = qwen_hybrid::read_qwen_hybrid_config(state.config_.model_dir);
+        if (!config_result.ok()) return config_result.status();
+        num_hidden_layers = static_cast<std::uint32_t>(config_result.value().num_hidden_layers);
+    }
     auto builder_result = models::select_pipeline_stage_model(state.config_.model_dir);
     if (!builder_result.ok()) return builder_result.status();
     const auto ranges = runtime::even_stage_ranges(
-        static_cast<std::uint32_t>(text_config.num_hidden_layers),
+        num_hidden_layers,
         static_cast<std::uint32_t>(state.config_.pipeline_parallel));
     if (ranges.size() != state.config_.pipeline_parallel) {
         return Status::invalid_argument(
@@ -990,10 +998,15 @@ Status ComputeSession::initialize_pipeline_parallel() {
         return Status::invalid_state("pipeline stage 0 model is unavailable", __FILE__,
                                      __LINE__);
     }
-    state.pp_model_ = std::make_unique<models::LoadedModel>(
-        concrete_rank != nullptr
-            ? models::LoadedModel::borrow_rank_model(*concrete_rank)
-            : models::LoadedModel::borrow_stage_model(*concrete_stage));
+    if (concrete_rank != nullptr) {
+        state.pp_model_ = std::make_unique<models::LoadedModel>(
+            models::LoadedModel::borrow_rank_model(*concrete_rank));
+    } else if (concrete_stage->qwen4exp_model() != nullptr ||
+               concrete_stage->grouped_model() != nullptr ||
+               concrete_stage->dense_model() != nullptr) {
+        state.pp_model_ = std::make_unique<models::LoadedModel>(
+            models::LoadedModel::borrow_stage_model(*concrete_stage));
+    }
     fprintf(stderr,
             "MEMORY_PLAN mode=%s pipeline=%u arena=%s used=%s available=%s\n",
             state.auto_arena_ ? "auto" : "fixed",
@@ -1898,7 +1911,26 @@ Result<runtime::ClefDecideResult> ComputeSession::clef_decide(
 }
 
 models::ModelInfo ComputeSession::model_info() const {
-    return models::make_model_info(impl_->model());
+    const Impl& state = *impl_;
+    if (state.pp_model_ == nullptr && !state.model_ &&
+        state.config_.resolved.model_class == models::ModelClass::MuseGlimmer) {
+        models::ModelInfo info;
+        info.family_name = "muse_glimmer";
+        auto cfg_res = muse_glimmer::read_config(state.config_.model_dir);
+        if (cfg_res.ok()) {
+            const auto& c = cfg_res.value();
+            info.hidden_size = c.hidden_size;
+            info.num_hidden_layers = c.num_hidden_layers;
+            info.num_attention_heads = c.num_attention_heads;
+            info.num_key_value_heads = c.num_key_value_heads;
+            info.attention_head_dim = c.head_dim;
+            info.vocab_size = c.vocab_size;
+            info.has_intermediate_size = true;
+            info.intermediate_size = c.intermediate_size;
+        }
+        return info;
+    }
+    return models::make_model_info(state.model());
 }
 
 PoolUsage ComputeSession::pool_usage() const {
