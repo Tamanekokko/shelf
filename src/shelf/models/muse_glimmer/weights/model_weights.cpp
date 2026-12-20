@@ -30,8 +30,13 @@ Result<gpu::Tensor> alloc_zero_bf16(std::size_t len, gpu::GpuArena& arena, hipSt
 }  // namespace
 
 bool uses_exl3_linear(const ModelWeights& w) noexcept {
+    if (w.lm_head.encoding == shelf::weights::MatrixEncoding::Exl3) return true;
     for (const auto& l : w.layers) {
-        if (l.q_proj.encoding == shelf::weights::MatrixEncoding::Exl3) return true;
+        for (const auto* m : {&l.q_proj, &l.k_proj, &l.v_proj, &l.o_proj,
+                              &l.attn_gate_proj, &l.mlp_gate_proj, &l.mlp_up_proj, &l.mlp_down_proj,
+                              &l.index_qk_proj, &l.index_q_proj, &l.index_k_proj}) {
+            if (m->encoding == shelf::weights::MatrixEncoding::Exl3) return true;
+        }
     }
     return false;
 }
@@ -41,7 +46,8 @@ shelf::weights::Exl3LinearShape exl3_linear_shape(const ModelWeights& w) noexcep
     shelf::weights::note_exl3_linear(w.lm_head, shape);
     for (const auto& l : w.layers) {
         for (const auto* m : {&l.q_proj, &l.k_proj, &l.v_proj, &l.o_proj,
-                              &l.attn_gate_proj, &l.mlp_gate_proj, &l.mlp_up_proj, &l.mlp_down_proj}) {
+                              &l.attn_gate_proj, &l.mlp_gate_proj, &l.mlp_up_proj, &l.mlp_down_proj,
+                              &l.index_qk_proj, &l.index_q_proj, &l.index_k_proj}) {
             shelf::weights::note_exl3_linear(*m, shape);
         }
     }
@@ -153,6 +159,30 @@ Result<ModelWeights> load_weights(
             st = check(p + item.first, {item.second.first, item.second.second}, true);
             if (!st.ok()) return st;
         }
+        if (cfg.has_qsa() && !cfg.is_sliding(i)) {
+            const std::uint64_t idx_q = cfg.indexer.n_heads * cfg.indexer.head_dim;
+            const std::uint64_t idx_k = cfg.indexer.head_dim;
+            const std::string ip = p + "self_attn.indexer.";
+            if (store.has_tensor(ip + "index_qk_proj.weight")) {
+                st = check(ip + "index_qk_proj.weight", {idx_q + idx_k, h}, true);
+                if (!st.ok()) return st;
+            } else {
+                st = check(ip + "q_proj.weight", {idx_q, h}, true);
+                if (!st.ok()) return st;
+                st = check(ip + "k_proj.weight", {idx_k, h}, true);
+                if (!st.ok()) return st;
+            }
+            const std::string qn_name = store.has_tensor(ip + "q_layernorm.weight")
+                ? (ip + "q_layernorm.weight")
+                : (ip + "q_norm.weight");
+            const std::string kn_name = store.has_tensor(ip + "k_layernorm.weight")
+                ? (ip + "k_layernorm.weight")
+                : (ip + "k_norm.weight");
+            st = check(qn_name, {idx_k}, false);
+            if (!st.ok()) return st;
+            st = check(kn_name, {idx_k}, false);
+            if (!st.ok()) return st;
+        }
     }
 
     auto load_mat = [&](const std::string& name,
@@ -231,6 +261,29 @@ Result<ModelWeights> load_weights(
                  {"mlp.down_proj.weight", &l.mlp_down_proj, PartitionAxis::RowParallel}}) {
             st = load_mat(p + item.suffix, *item.dst, item.axis);
             if (!st.ok()) return st;
+        }
+        if (cfg.has_qsa() && !cfg.is_sliding(i)) {
+            const std::string ip = p + "self_attn.indexer.";
+            if (store.has_tensor(ip + "index_qk_proj.weight")) {
+                st = load_mat(ip + "index_qk_proj.weight", l.index_qk_proj, PartitionAxis::Replicated);
+                if (!st.ok()) return st;
+            } else {
+                st = load_mat(ip + "q_proj.weight", l.index_q_proj, PartitionAxis::Replicated);
+                if (!st.ok()) return st;
+                st = load_mat(ip + "k_proj.weight", l.index_k_proj, PartitionAxis::Replicated);
+                if (!st.ok()) return st;
+            }
+            const std::string qn_name = store.has_tensor(ip + "q_layernorm.weight")
+                ? (ip + "q_layernorm.weight")
+                : (ip + "q_norm.weight");
+            const std::string kn_name = store.has_tensor(ip + "k_layernorm.weight")
+                ? (ip + "k_layernorm.weight")
+                : (ip + "k_norm.weight");
+            st = load_vec(qn_name, l.index_q_layernorm);
+            if (!st.ok()) return st;
+            st = load_vec(kn_name, l.index_k_layernorm);
+            if (!st.ok()) return st;
+            l.has_qsa_indexer = true;
         }
     }
     return w;

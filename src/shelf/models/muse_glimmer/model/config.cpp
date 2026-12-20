@@ -1,4 +1,5 @@
 #include <shelf/models/muse_glimmer/model/config.h>
+#include <shelf/kernels/optimized/qsa.h>
 
 #include <fstream>
 #include <nlohmann/json.hpp>
@@ -83,6 +84,58 @@ Result<Config> read_config(const std::string& model_dir) {
         if (c.num_hidden_layers == 0 || c.hidden_size == 0 || c.head_dim == 0 ||
             c.num_key_value_heads == 0 || c.num_attention_heads % c.num_key_value_heads != 0)
             return Status::invalid_argument("muse_glimmer: invalid geometry", __FILE__, __LINE__);
+
+        const auto read_qsa_size = [&](const char* flat_key, const char* nested_key,
+                                       std::size_t fallback) -> std::size_t {
+            if (tc.contains(flat_key) && !tc[flat_key].is_null())
+                return tc[flat_key].get<std::size_t>();
+            if (tc.contains("indexer") && tc["indexer"].is_object() &&
+                tc["indexer"].contains(nested_key) && !tc["indexer"][nested_key].is_null())
+                return tc["indexer"][nested_key].get<std::size_t>();
+            if (root.contains(flat_key) && !root[flat_key].is_null())
+                return root[flat_key].get<std::size_t>();
+            return fallback;
+        };
+        const auto read_qsa_double = [&](const char* flat_key, const char* nested_key,
+                                         double fallback) -> double {
+            if (tc.contains(flat_key) && !tc[flat_key].is_null())
+                return tc[flat_key].get<double>();
+            if (tc.contains("indexer") && tc["indexer"].is_object() &&
+                tc["indexer"].contains(nested_key) && !tc["indexer"][nested_key].is_null())
+                return tc["indexer"][nested_key].get<double>();
+            if (root.contains(flat_key) && !root[flat_key].is_null())
+                return root[flat_key].get<double>();
+            return fallback;
+        };
+
+        const std::size_t idx_heads = read_qsa_size("indexer_n_heads", "n_heads", 0u);
+        if (idx_heads > 0u) {
+            c.indexer.n_heads = idx_heads;
+            c.indexer.kv_heads = read_qsa_size("indexer_kv_heads", "kv_heads", 1u);
+            c.indexer.head_dim = read_qsa_size("indexer_head_dim", "head_dim",
+                                               ::shelf::kernel::kQsaHeadDim);
+            c.indexer.budget = read_qsa_size("indexer_budget", "budget", 2048u);
+            c.indexer.compress_ratio = read_qsa_size("indexer_compress_ratio", "compress_ratio", 4u);
+            c.indexer.rotary_dim = read_qsa_size("indexer_rotary_dim", "rotary_dim", 64u);
+            c.indexer.rope_theta = read_qsa_double("indexer_rope_theta", "rope_theta", 10000000.0);
+
+            const bool ratio_pow2 = c.indexer.compress_ratio > 0u &&
+                                    (c.indexer.compress_ratio & (c.indexer.compress_ratio - 1u)) == 0u;
+            if (c.indexer.kv_heads != 1u ||
+                c.indexer.head_dim != ::shelf::kernel::kQsaHeadDim ||
+                c.indexer.n_heads > ::shelf::kernel::kQsaSelectMaxHeads ||
+                !ratio_pow2 ||
+                c.indexer.budget == 0u ||
+                (c.indexer.budget % c.indexer.compress_ratio) != 0u ||
+                (c.indexer.budget / c.indexer.compress_ratio) > ::shelf::kernel::kQsaSelectMaxTopK ||
+                c.indexer.rotary_dim == 0u ||
+                (c.indexer.rotary_dim & 1u) != 0u ||
+                c.indexer.rotary_dim > c.indexer.head_dim ||
+                c.indexer.rope_theta <= 0.0) {
+                return Status::invalid_argument(
+                    "muse_glimmer: invalid QSA indexer configuration", __FILE__, __LINE__);
+            }
+        }
         return c;
     } catch (const nlohmann::json::exception& e) {
         return Status::invalid_argument(

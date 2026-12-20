@@ -8,7 +8,9 @@ Result<shelf::runtime::ModelDefinition> build_model_definition(
     const ModelWeights& weights,
     const shelf::runtime::ExecutorConfig& executor_config,
     const shelf::weights::Exl3LinearShape& exl3_linear_shape) {
-    auto lowered = lower_to_primitives(config, weights);
+    const std::uint32_t max_context_tokens =
+        executor_config.max_context_tokens != 0u ? executor_config.max_context_tokens : 512u;
+    auto lowered = lower_to_primitives(config, weights, max_context_tokens);
     if (!lowered.ok()) return lowered.status();
 
     const bool stage_enabled = weights.stage.enabled;
@@ -17,6 +19,7 @@ Result<shelf::runtime::ModelDefinition> build_model_definition(
         ? weights.stage.layers.layer_hi
         : static_cast<std::uint32_t>(config.num_hidden_layers);
     const std::uint32_t local_layers = layer_hi - layer_lo;
+    const std::uint32_t qsa_layers = config.qsa_layer_count(layer_lo, layer_hi);
 
     shelf::runtime::ModelDefinition definition;
     auto& input = definition.input;
@@ -27,6 +30,14 @@ Result<shelf::runtime::ModelDefinition> build_model_definition(
         input.model.embed_tokens = &weights.embed_tokens;
     }
     input.lowered = lowered.release();
+    if (qsa_layers > 0u) {
+        const std::uint32_t ratio = static_cast<std::uint32_t>(config.indexer.compress_ratio);
+        input.uses_qsa_state = true;
+        input.qsa_layers = qsa_layers;
+        input.qsa_head_dim = static_cast<std::uint32_t>(config.indexer.head_dim);
+        input.qsa_compress_ratio = ratio;
+        input.qsa_max_blocks = (max_context_tokens + ratio - 1u) / ratio;
+    }
 
     const std::uint32_t tp_size = weights.tp_size == 0u ? 1u : weights.tp_size;
     auto& resolved = definition.config;

@@ -1262,7 +1262,25 @@ public:
     }
 
     std::vector<state::StateSpec> state_specs(std::uint32_t) const override {
-        return make_hybrid_state_specs(hybrid_);
+        auto specs = make_hybrid_state_specs(hybrid_);
+        const auto& stage = weights_->stage;
+        const std::uint32_t lo = stage.enabled ? stage.layers.layer_lo : 0u;
+        const std::uint32_t hi = stage.enabled
+            ? stage.layers.layer_hi
+            : static_cast<std::uint32_t>(config_.num_hidden_layers);
+        const std::uint32_t qsa_layers = config_.qsa_layer_count(lo, hi);
+        if (qsa_layers > 0u) {
+            state::StateSpec qsa;
+            qsa.state_id = state::kStateIdQsaKey;
+            qsa.debug_name = "qsa_key_cache";
+            qsa.trait = state::StateTrait::PagedToken;
+            qsa.num_layers = qsa_layers;
+            qsa.participates_in_prefix_cache = true;
+            qsa.participates_in_spec_rollback = true;
+            qsa.participates_in_kv_banker = false;
+            specs.push_back(std::move(qsa));
+        }
+        return specs;
     }
 
     ModelMemoryReport memory_report() const noexcept override { return {}; }
@@ -1277,7 +1295,8 @@ public:
         merge_workspace_req(out, weights_->lm_head, max_batch_rows);
         for (const auto& l : weights_->layers) {
             for (const auto* w : {&l.q_proj, &l.k_proj, &l.v_proj, &l.o_proj,
-                                  &l.attn_gate_proj, &l.mlp_gate_proj, &l.mlp_up_proj, &l.mlp_down_proj}) {
+                                  &l.attn_gate_proj, &l.mlp_gate_proj, &l.mlp_up_proj, &l.mlp_down_proj,
+                                  &l.index_qk_proj, &l.index_q_proj, &l.index_k_proj}) {
                 merge_workspace_req(out, *w, max_batch_rows);
             }
         }

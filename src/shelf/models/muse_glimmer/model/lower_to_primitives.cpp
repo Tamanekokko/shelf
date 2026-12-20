@@ -1,5 +1,6 @@
 #include <shelf/models/muse_glimmer/model/lower_to_primitives.h>
 #include <shelf/models/common/emitter.h>
+#include <shelf/models/common/qwen_backbone/qsa/indexer_lowering.h>
 #include <shelf/models/common/qwen_backbone/weight_slot.h>
 
 #include <cmath>
@@ -10,7 +11,7 @@ namespace shelf::muse_glimmer {
 namespace RT = shelf::runtime;
 
 Result<::shelf::runtime::LoweredPrimitives> lower_to_primitives(
-    const Config& c, const ModelWeights& w) {
+    const Config& c, const ModelWeights& w, std::uint32_t max_context_tokens) {
     if (w.layers.size() != c.num_hidden_layers || c.head_dim == 0 ||
         c.num_key_value_heads == 0 || c.num_attention_heads % c.num_key_value_heads != 0)
         return Status::invalid_argument("muse_glimmer: invalid lowering geometry", __FILE__, __LINE__);
@@ -107,6 +108,8 @@ Result<::shelf::runtime::LoweredPrimitives> lower_to_primitives(
     const float attn_scale = static_cast<float>(c.qk_scale_factor / std::sqrt(static_cast<double>(d)));
     const float rms_eps = static_cast<float>(c.rms_norm_eps);
     const float post_eps = static_cast<float>(c.post_norm_eps);
+    const uint32_t effective_max_ctx = max_context_tokens != 0u ? max_context_tokens : 512u;
+    uint32_t next_qsa_state = 0u;
 
     for (uint32_t i = layer_lo; i < layer_hi; ++i) {
         const auto& l = w.layers[i];
@@ -142,7 +145,50 @@ Result<::shelf::runtime::LoweredPrimitives> lower_to_primitives(
         auto context = em.value(q);
         RT::PagedAttentionNode pan{attn, attn_scale, local_idx};
         pan.sliding_window = c.is_sliding(i) ? static_cast<uint32_t>(c.sliding_window) : 0u;
-        em.emit(RT::PrimitiveNode{pan}, {qr}, {context}, {state});
+        if (c.has_qsa() && !c.is_sliding(i) && l.has_qsa_indexer) {
+            const uint32_t ratio = static_cast<uint32_t>(c.indexer.compress_ratio);
+            const uint32_t blocks = (effective_max_ctx + ratio - 1u) / ratio;
+            const uint32_t mask_bytes = ((blocks + 31u) / 32u) * 4u;
+            ::shelf::qwen_backbone::QsaIndexerGeometry geo;
+            geo.hidden = h;
+            geo.heads = static_cast<uint32_t>(c.indexer.n_heads);
+            geo.head_dim = static_cast<uint32_t>(c.indexer.head_dim);
+            geo.rotary_dim = static_cast<uint32_t>(c.indexer.rotary_dim);
+            geo.compress_ratio = ratio;
+            geo.blocks = blocks;
+            geo.top_k = static_cast<uint32_t>(c.indexer.budget / c.indexer.compress_ratio);
+            geo.mask_bytes = mask_bytes;
+            geo.state_index = next_qsa_state++;
+            geo.theta = static_cast<float>(c.indexer.rope_theta);
+            geo.position_scale = 1.0f;
+            geo.eps = rms_eps;
+            geo.pre_pool_key_norm = false;
+
+            ::shelf::qwen_backbone::QsaIndexerWeights idx_w;
+            ::shelf::qwen_backbone::QsaIndexerIndices idx_i;
+            if (l.index_qk_proj.rows > 0u) {
+                idx_w.qk_proj = &l.index_qk_proj;
+                idx_i.w_qk_proj = weight(l.index_qk_proj);
+            } else {
+                idx_w.q_proj = &l.index_q_proj;
+                idx_w.k_proj = &l.index_k_proj;
+                idx_i.w_q_proj = weight(l.index_q_proj);
+                idx_i.w_k_proj = weight(l.index_k_proj);
+            }
+            idx_i.p_q_norm = param(l.index_q_layernorm);
+            idx_i.p_k_norm = param(l.index_k_layernorm);
+
+            auto qsa_out = ::shelf::qwen_backbone::emit_qsa_indexer(
+                em, geo, idx_w, idx_i, n, p.c_str());
+            if (!qsa_out.ok()) return qsa_out.status();
+
+            pan.has_block_mask = true;
+            pan.mask_bytes = pg.value_features(qsa_out.value().mask);
+            pan.block_size = ratio;
+            em.emit(RT::PrimitiveNode{pan}, {qr, qsa_out.value().mask}, {context}, {state});
+        } else {
+            em.emit(RT::PrimitiveNode{pan}, {qr}, {context}, {state});
+        }
         pg.nodes.back().debug_name = p + "attention";
 
         auto gate_lin = em.linear(l.attn_gate_proj, weight(l.attn_gate_proj), n);

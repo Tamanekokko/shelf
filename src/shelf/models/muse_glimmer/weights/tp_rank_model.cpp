@@ -1,4 +1,5 @@
 #include <shelf/models/muse_glimmer/weights/tp_rank_model.h>
+#include <shelf/inference/state/qsa_state_pool.h>
 #include <shelf/models/muse_glimmer/model/config.h>
 #include <shelf/models/muse_glimmer/model/executor_definition.h>
 #include <shelf/models/muse_glimmer/weights/model_weights.h>
@@ -14,10 +15,12 @@ class MuseGlimmerTpRankModel final : public shelf::models::TpRankModel {
 public:
     MuseGlimmerTpRankModel(Config config,
                            ModelWeights weights,
-                           ::shelf::runtime::TensorParallelContext context)
+                           ::shelf::runtime::TensorParallelContext context,
+                           std::uint32_t max_context_tokens)
         : config_(std::move(config)),
           weights_(std::move(weights)),
-          context_(context) {
+          context_(context),
+          max_context_tokens_(max_context_tokens) {
         const auto& stage = weights_.stage;
         const std::uint32_t lo = stage.enabled ? stage.layers.layer_lo : 0u;
         const std::uint32_t hi = stage.enabled
@@ -56,8 +59,39 @@ public:
             add_matrix_bytes(total, l.mlp_gate_proj);
             add_matrix_bytes(total, l.mlp_up_proj);
             add_matrix_bytes(total, l.mlp_down_proj);
+            add_matrix_bytes(total, l.index_qk_proj);
+            add_matrix_bytes(total, l.index_q_proj);
+            add_matrix_bytes(total, l.index_k_proj);
         }
         return total;
+    }
+
+    std::size_t prefix_capture_reserve_bytes(
+        std::size_t max_scheduled_requests) const override {
+        const auto& stage = weights_.stage;
+        const std::uint32_t lo = stage.enabled ? stage.layers.layer_lo : 0u;
+        const std::uint32_t hi = stage.enabled
+            ? stage.layers.layer_hi
+            : static_cast<std::uint32_t>(config_.num_hidden_layers);
+        const std::uint32_t qsa_layers = config_.qsa_layer_count(lo, hi);
+        if (qsa_layers == 0u) return 0u;
+        const std::uint32_t ratio = static_cast<std::uint32_t>(config_.indexer.compress_ratio);
+        const std::uint32_t blocks = (max_context_tokens_ + ratio - 1u) / ratio;
+        const auto layout = ::shelf::state::QsaKeyStatePoolLayout::make(
+            qsa_layers, static_cast<std::uint32_t>(config_.indexer.head_dim), ratio, blocks);
+        return ::shelf::state::qsa_key_state_pool_bytes(
+                   static_cast<std::uint32_t>(max_scheduled_requests), layout,
+                   ::shelf::state::QsaPoolStorage::PrefixCapture)
+            .total();
+    }
+
+    bool uses_qsa_state() const override {
+        const auto& stage = weights_.stage;
+        const std::uint32_t lo = stage.enabled ? stage.layers.layer_lo : 0u;
+        const std::uint32_t hi = stage.enabled
+            ? stage.layers.layer_hi
+            : static_cast<std::uint32_t>(config_.num_hidden_layers);
+        return config_.qsa_layer_count(lo, hi) > 0u;
     }
 
     std::uint64_t host_pinned_bytes() const override { return 0; }
@@ -86,6 +120,7 @@ private:
     ::shelf::runtime::KvGeometry kv_geometry_;
     ::shelf::state::GdnStatePoolLayout gdn_layout_{};
     shelf::scheduling::StopTokens stop_tokens_;
+    std::uint32_t max_context_tokens_ = 512u;
 };
 
 }  // namespace
@@ -133,7 +168,8 @@ Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_tp_rank_model(
         : static_cast<std::uint32_t>(cfg.vocab_size);
 
     return std::unique_ptr<::shelf::runtime::TpRankModel>(
-        std::make_unique<MuseGlimmerTpRankModel>(cfg_res.release(), w_res.release(), ctx));
+        std::make_unique<MuseGlimmerTpRankModel>(cfg_res.release(), w_res.release(), ctx,
+                                                 config.max_seq_len + 1u));
 }
 
 }  // namespace shelf::muse_glimmer

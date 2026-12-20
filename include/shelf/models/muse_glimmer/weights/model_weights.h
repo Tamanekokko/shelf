@@ -25,6 +25,12 @@ struct LayerWeights {
     shelf::weights::MatrixWeight mlp_gate_proj;
     shelf::weights::MatrixWeight mlp_up_proj;
     shelf::weights::MatrixWeight mlp_down_proj;
+    shelf::weights::MatrixWeight index_qk_proj;
+    shelf::weights::MatrixWeight index_q_proj;
+    shelf::weights::MatrixWeight index_k_proj;
+    gpu::Tensor index_q_layernorm;
+    gpu::Tensor index_k_layernorm;
+    bool has_qsa_indexer = false;
 };
 
 struct ModelWeights {

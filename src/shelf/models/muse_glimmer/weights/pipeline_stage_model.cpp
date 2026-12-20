@@ -46,6 +46,9 @@ public:
             add_matrix_bytes(total, l.mlp_gate_proj);
             add_matrix_bytes(total, l.mlp_up_proj);
             add_matrix_bytes(total, l.mlp_down_proj);
+            add_matrix_bytes(total, l.index_qk_proj);
+            add_matrix_bytes(total, l.index_q_proj);
+            add_matrix_bytes(total, l.index_k_proj);
         }
         return total;
     }
