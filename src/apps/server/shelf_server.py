@@ -1770,9 +1770,9 @@ async def _serve(opts) -> int:
     is_plamo = model_type == "plamo3"
     is_hunyuan_dense = model_type == "hunyuan_v1_dense"
     is_muse_glimmer = model_type in ("muse_glimmer", "muse_glimmer_text")
-    non_reasoning = is_plamo or is_hunyuan_dense or is_muse_glimmer
+    non_reasoning = is_plamo or is_hunyuan_dense
     is_hy4 = model_type == "hy_v4_flash"
-    if opts.backbone_tp and (is_hy4 or non_reasoning):
+    if opts.backbone_tp and (is_hy4 or non_reasoning or is_muse_glimmer):
         raise SystemExit("--backbone-tp は Qwen4Exp 用のオプションです")
     if is_hy4:
         if opts.data_parallel > 1:
@@ -1837,11 +1837,16 @@ async def _serve(opts) -> int:
             raise SystemExit("Hy4 の思考終了 token が見つかりません")
         processor._shelf_reasoning_close_ids = tuple(close_ids)
         reasoning_capability = {"thinking": True, "effort": True, "close_token": -1}
+    elif is_muse_glimmer:
+        processor._shelf_muse_glimmer = True
+        if getattr(processor, "tokenizer", processor) is not processor:
+            processor.tokenizer._shelf_muse_glimmer = True
+        reasoning_capability = {"thinking": True, "effort": True, "close_token": -1}
     elif non_reasoning:
         reasoning_capability = {"thinking": False, "effort": False, "close_token": -1}
     else:
         reasoning_capability = await asyncio.to_thread(codec.reasoning_capability, processor)
-    if not non_reasoning and not is_hy4 and not (reasoning_capability["thinking"] and reasoning_capability["effort"]):
+    if not non_reasoning and not is_hy4 and not is_muse_glimmer and not (reasoning_capability["thinking"] and reasoning_capability["effort"]):
         _log("Reasoning is part of the Chat Completions contract, but the "
              "loaded chat template does not support it.")
         _log(f"  probe: {reasoning_capability}")
@@ -1856,16 +1861,20 @@ async def _serve(opts) -> int:
         )
 
     default_presence_penalty = resolve_default_presence_penalty(
-        config, opts.default_presence_penalty, is_hy4=is_hy4, non_reasoning=non_reasoning
+        config, opts.default_presence_penalty, is_hy4=is_hy4, non_reasoning=(non_reasoning or is_muse_glimmer)
     )
     soft_close_tokens: tuple[int, ...] = ()
-    if not non_reasoning and not is_hy4 and reasoning_capability["close_token"] >= 0:
+    if not non_reasoning and not is_hy4 and not is_muse_glimmer and reasoning_capability["close_token"] >= 0:
         soft_close_tokens = await asyncio.to_thread(codec.reasoning_soft_close_ids, processor)
 
     prompt_processor = await asyncio.to_thread(
         codec.load_processor, opts.model_dir, max_seq_len=initial_max_seq_len)
     if is_hy4:
         prompt_processor._shelf_hy4 = True
+    elif is_muse_glimmer:
+        prompt_processor._shelf_muse_glimmer = True
+        if getattr(prompt_processor, "tokenizer", prompt_processor) is not prompt_processor:
+            prompt_processor.tokenizer._shelf_muse_glimmer = True
     for attr in ("_shelf_reasoning_capability", "_shelf_reasoning_close_ids", "_shelf_reasoning_soft_close_ids"):
         cached = getattr(processor, attr, None)
         if cached is not None and codec.supports_parallel_prepare(prompt_processor):
@@ -1921,7 +1930,8 @@ async def _serve(opts) -> int:
         vocab_size=(lambda config: config.get("text_config", config).get("vocab_size", 0))(
             json.loads((Path(opts.model_dir) / "config.json").read_text())),
         supported_reasoning_efforts=(
-            codec.accepted_reasoning_efforts(processor)
+            ("low", "medium", "high", "xhigh") if is_muse_glimmer
+            else codec.accepted_reasoning_efforts(processor)
             if not non_reasoning and not is_hy4 else codec.REASONING_EFFORTS),
         default_presence_penalty=default_presence_penalty,
         default_reasoning_budget_tokens=opts.reasoning_budget_tokens,

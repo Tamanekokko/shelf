@@ -192,8 +192,17 @@ def _render(processor, messages, tools, enable_thinking, add_generation_prompt,
         "preserve_thinking": preserve_thinking,
     }
     explicit_effort = bool(template_kwargs and "reasoning_effort" in template_kwargs)
+    is_muse = getattr(processor, "_shelf_muse_glimmer", False) or getattr(
+        getattr(processor, "tokenizer", None), "_shelf_muse_glimmer", False
+    )
     if not explicit_effort:
-        if enable_thinking:
+        if is_muse:
+            kwargs["reasoning_effort"] = (
+                reasoning_effort
+                if enable_thinking and reasoning_effort in ("low", "medium", "high", "xhigh")
+                else "low"
+            )
+        elif enable_thinking:
             effective_effort = (
                 resolve_reasoning_effort(
                     processor, reasoning_effort, enable_thinking=True)

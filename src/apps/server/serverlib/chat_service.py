@@ -29,7 +29,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Optional
 
-from shelf_chat import codec, reasoning
+from shelf_chat import codec, muse_glimmer, reasoning
 
 from .compute_client import (
     ComputeCancelled,
@@ -337,16 +337,19 @@ class ChatService:
     def _prepare(self, request: ChatRequest) -> PreparedChat:
         messages = openai_messages_to_hf(request.messages)
 
+        tokenizer = getattr(self._prompt_processor, "tokenizer", self._prompt_processor)
+        is_muse = getattr(tokenizer, "_shelf_muse_glimmer", False) or getattr(
+            self._prompt_processor, "_shelf_muse_glimmer", False
+        )
         tools = request.tools if request.tool_choice != "none" else None
-        strict_tools = bool(tools and any(t["function"].get("strict") for t in tools))
-        choose_tool_name = request.tool_choice == "required" and len(tools or ()) > 1
+        strict_tools = False if is_muse else bool(tools and any(t["function"].get("strict") for t in tools))
+        choose_tool_name = False if is_muse else (request.tool_choice == "required" and len(tools or ()) > 1)
         grammar_tools = strict_tools or choose_tool_name
         if request.ignore_eos and (request.response_schema is not None or grammar_tools):
             raise OpenAIProtocolError("ignore_eos is incompatible with structured output",
                                       param="ignore_eos", code="unsupported_parameter")
         if strict_tools and request.stop:
             raise OpenAIProtocolError("strict tools do not support stop", param="stop", code="unsupported_parameter")
-        tokenizer = getattr(self._prompt_processor, "tokenizer", self._prompt_processor)
         translation = type(tokenizer).__name__ == "Plamo3Tokenizer"
         if request.template_kwargs and not translation:
             raise OpenAIProtocolError(
@@ -405,7 +408,7 @@ class ChatService:
             ) from exc
 
         tool_prefix = ""
-        if request.tool_choice in ("required", "named") and not strict_tools:
+        if not is_muse and request.tool_choice in ("required", "named") and not strict_tools:
             tool_prefix = "<tool_call>\n<function="
             if not choose_tool_name:
                 name = request.forced_tool_name or tools[0]["function"]["name"]
@@ -530,7 +533,8 @@ class ChatService:
 
     async def complete(self, request: ChatRequest) -> AssistantResult:
         prepared = await asyncio.to_thread(self.prepare, request)
-        if request.stop or prepared.tool_prefix or prepared.grammar is not None:
+        is_muse = getattr(self._processor, "_shelf_muse_glimmer", False)
+        if request.stop or prepared.tool_prefix or prepared.grammar is not None or is_muse:
             content, reasoning_parts, calls = [], [], []
             done = None
             async for event in self.stream(request, prepared):
@@ -651,8 +655,10 @@ class ChatService:
     async def _stream_impl(self, prepared: PreparedChat,
                            request: ChatRequest) -> AsyncIterator[Any]:
         tracker = {"tokens": 0, "reasoning_tokens": 0}
+        is_muse = getattr(self._processor, "_shelf_muse_glimmer", False)
         strict = bool(prepared.tools and any(t["function"].get("strict") for t in prepared.tools))
-        inner = (self._stream_strict_tools(prepared, request, tracker) if strict
+        inner = (self._stream_muse_glimmer(prepared, request, tracker) if is_muse
+                 else self._stream_strict_tools(prepared, request, tracker) if strict
                  else self._stream_forced_tools(prepared, request, tracker) if prepared.tool_prefix
                  else self._stream_tools(prepared, request, tracker) if prepared.tools
                  else self._stream_text(prepared, request, tracker))
@@ -723,6 +729,92 @@ class ChatService:
             ignore_eos=request.ignore_eos,
             **kwargs,
         )
+
+    async def _stream_muse_glimmer(self, prepared: PreparedChat,
+                                   request: ChatRequest, tracker: dict) -> AsyncIterator[Any]:
+        parser = muse_glimmer.MuseGlimmerStreamParser(
+            self._processor,
+            tools=prepared.tools,
+            token_bytes=codec._stream_token_bytes(self._processor),
+        )
+        generated: list[int] = []
+        call_idx = 0
+
+        def _emit(delta):
+            nonlocal call_idx
+            if delta.kind == muse_glimmer.REASONING:
+                return ReasoningDelta(delta.text)
+            if delta.kind == muse_glimmer.CONTENT:
+                return ContentDelta(delta.text)
+            ev = ToolCallDelta(
+                index=call_idx,
+                call_id=f"call_{call_idx}",
+                name=delta.name,
+                arguments=delta.arguments,
+            )
+            call_idx += 1
+            return ev
+
+        stop_on_eos = not request.ignore_eos
+        stream = self._stream_open(prepared, request)
+        try:
+            async for event in stream:
+                if "token_ids" in event or "token_id" in event:
+                    batch = event["token_ids"] if "token_ids" in event else (int(event["token_id"]),)
+                    generated.extend(int(t) for t in batch)
+                    tracker["tokens"] = len(generated)
+                    for delta in parser.feed(batch, stop_on_eos=stop_on_eos):
+                        tracker["reasoning_tokens"] = parser.reasoning_tokens
+                        yield _emit(delta)
+                    if stop_on_eos and parser.saw_stop:
+                        tail = list(parser.finalize())
+                        tracker["reasoning_tokens"] = parser.reasoning_tokens
+                        for delta in tail:
+                            yield _emit(delta)
+                        tracker["tokens"] = parser.consumed_tokens
+                        yield StreamDone(
+                            "tool_calls" if parser.has_tool_calls else "stop",
+                            prompt_tokens=len(prepared.prompt_ids),
+                            completion_tokens=parser.consumed_tokens,
+                            cached_tokens=0,
+                            reasoning_tokens=parser.reasoning_tokens,
+                        )
+                        return
+                elif "done" in event:
+                    done = event["done"]
+                    final_ids = [int(x) for x in done.get("generated_ids", generated)]
+                    log_tokens(final_ids)
+                    tracker["tokens"] = len(final_ids)
+                    if final_ids[:len(generated)] == generated:
+                        tail = list(parser.feed(final_ids[len(generated):], stop_on_eos=stop_on_eos))
+                        tail.extend(parser.finalize())
+                        tracker["reasoning_tokens"] = parser.reasoning_tokens
+                        for delta in tail:
+                            yield _emit(delta)
+                    else:
+                        for delta in parser.finalize():
+                            yield _emit(delta)
+                        tracker["reasoning_tokens"] = parser.reasoning_tokens
+                    yield StreamDone(
+                        map_finish_reason(
+                            str(done.get("finish_reason", "")),
+                            has_tool_calls=parser.has_tool_calls,
+                        ),
+                        prompt_tokens=len(prepared.prompt_ids),
+                        completion_tokens=len(final_ids),
+                        cached_tokens=_cached_tokens(done),
+                        speculative_stats=done.get("speculative_stats"),
+                        reasoning_tokens=parser.reasoning_tokens,
+                    )
+                    return
+        except ComputeInvalidArgument as exc:
+            raise OpenAIProtocolError(str(exc)) from exc
+        except ComputeUnavailableError as exc:
+            raise ChatServiceError(str(exc), code="service_unavailable", status=503) from exc
+        except ComputeError as exc:
+            raise ChatServiceError(str(exc), code="compute_error") from exc
+        finally:
+            await stream.aclose()
 
     async def _stream_text(self, prepared: PreparedChat,
                            request: ChatRequest, tracker: dict) -> AsyncIterator[Any]:
