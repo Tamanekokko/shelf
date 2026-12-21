@@ -543,10 +543,12 @@ Status emit_node(Ctx& c, const PrimitiveGraphNode& node) {
             return Status::make_ok();
         }
         case PrimitiveKind::RESIDUAL_ADD: {
+            const auto& rn = node_as<ResidualAddNode>(node);
             DispatchBinding b = base_binding(KernelId::RESIDUAL_ADD);
             for (uint32_t i = 0; i < node.inputs.size() && i < kMaxIoSlots; ++i)
                 b.input_slots[i] = node.inputs[i].id;
             b.input_count = static_cast<uint32_t>(node.inputs.size());
+            b.cvec_layer = rn.cvec_layer;
             auto po = c.produce(node.outputs[0]);
             if (!po.ok()) return po;
             b.output_slots[0] = node.outputs[0].id;

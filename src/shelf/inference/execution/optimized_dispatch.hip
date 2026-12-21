@@ -3254,6 +3254,8 @@ Result<OptimizedLaunchResult> try_launch_linear_exl3_with_boundary(
     if (i9_enabled && !ctx.tp_active && !ctx.value_trace && !ctx.layer_override_count &&
         ctx.actual_rows > 0 && ctx.actual_rows <= 16 && index + 4u < dispatch_end &&
         program.dispatches[index + 1u].kernel_id == KernelId::RESIDUAL_ADD &&
+        !(program.dispatches[index + 1u].cvec_layer != UINT32_MAX &&
+          ctx.cvec.covers(program.dispatches[index + 1u].cvec_layer, ctx.cvec.hidden)) &&
         program.dispatches[index + 2u].kernel_id == KernelId::RMS_NORM &&
         program.dispatches[index + 3u].kernel_id == KernelId::LINEAR_EXL3_INT8 &&
         program.dispatches[index + 4u].kernel_id == KernelId::LINEAR_EXL3_INT8) {
@@ -3830,6 +3832,10 @@ Result<OptimizedLaunchResult> try_launch_optimized(
             return try_launch_elementwise(program, dispatch_index, ctx, stream);
         }
         case KernelId::RESIDUAL_ADD: {
+            const auto& rb = program.dispatches[dispatch_index];
+            if (rb.cvec_layer != UINT32_MAX && ctx.cvec.covers(rb.cvec_layer, ctx.cvec.hidden)) {
+                return try_launch_elementwise(program, dispatch_index, ctx, stream);
+            }
             auto moe = try_moe_hybrid_decode_fusion(program, dispatch_index, dispatch_end, ctx, stream);
             if (!moe.ok() || moe.value().kind == OptimizedLaunchKind::Launched) return moe;
             auto fp8 = try_launch_fp8_residual_norm_quantize(

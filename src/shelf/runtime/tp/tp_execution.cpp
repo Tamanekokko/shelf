@@ -174,6 +174,10 @@ void try_fuse_combine_consumer(const PrimitiveGraph& graph, const Program& progr
     if (consumer.outputs.size() != 1u) return;
     const PrimitiveKind kind = primitive_kind_of(consumer.node);
     if (kind == PrimitiveKind::RESIDUAL_ADD && consumer.inputs.size() == 2u) {
+        const auto& rn = std::get<ResidualAddNode>(consumer.node);
+        if (rn.cvec_layer != UINT32_MAX && ::shelf::cvec::covers_host(rn.cvec_layer, rn.shape.features)) {
+            return;
+        }
         ValueId residual{};
         bool found = false;
         for (const ValueId input : consumer.inputs) {

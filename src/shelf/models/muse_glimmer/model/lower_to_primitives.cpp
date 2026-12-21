@@ -79,9 +79,11 @@ Result<::shelf::runtime::LoweredPrimitives> lower_to_primitives(
         pg.nodes.back().debug_name = name;
         return out;
     };
-    auto residual = [&](RT::ValueId a, RT::ValueId b, const std::string& name) {
+    auto residual = [&](RT::ValueId a, RT::ValueId b, const std::string& name,
+                        uint32_t cvec_layer = UINT32_MAX) {
         auto out = em.value(h);
-        em.emit(RT::PrimitiveNode{RT::ResidualAddNode{RT::RowwiseShapeKey{h}}}, {a, b}, {out});
+        RT::ResidualAddNode rn{RT::RowwiseShapeKey{h}, cvec_layer};
+        em.emit(RT::PrimitiveNode{rn}, {a, b}, {out});
         pg.nodes.back().debug_name = name;
         return out;
     };
@@ -203,7 +205,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_to_primitives(
         pg.nodes.back().debug_name = p + "o_proj";
         if (tp_active) pg.nodes.back().tp_combine = 1;
         out = norm_p(out, h, h, param(l.post_attention_layernorm), 1.0f, post_eps, p + "post_attn_norm");
-        auto ar = residual(x, out, p + "attn_residual");
+        auto ar = residual(x, out, p + "attn_residual", i);
 
         auto n2 = norm_p(ar, h, h, param(l.pre_feedforward_layernorm), 1.0f, rms_eps, p + "pre_ffn_norm");
         auto mg = em.linear(l.mlp_gate_proj, weight(l.mlp_gate_proj), n2);
@@ -217,7 +219,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_to_primitives(
         pg.nodes.back().debug_name = p + "mlp_down";
         if (tp_active) pg.nodes.back().tp_combine = 1;
         md = norm_p(md, h, h, param(l.post_feedforward_layernorm), 1.0f, post_eps, p + "post_ffn_norm");
-        x = residual(ar, md, p + "output");
+        x = residual(ar, md, p + "output", i);
         lowered.layer_output_values.emplace_back(i, x);
     }
 

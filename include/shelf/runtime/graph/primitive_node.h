@@ -124,6 +124,7 @@ struct RmsNormNode {
 
 struct ResidualAddNode {
     RowwiseShapeKey shape;
+    uint32_t cvec_layer = UINT32_MAX;
 };
 
 enum class SplitLayout : uint32_t {

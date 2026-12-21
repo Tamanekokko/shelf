@@ -4,6 +4,7 @@
 #include <shelf/inference/execution/moe_dispatch.h>
 #include <shelf/kernels/optimized/elementwise.h>
 #include <shelf/kernels/fused/silu_scale.h>
+#include <shelf/kernels/fused/hyper_connection.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/inference/execution/selectors/elementwise_selector.h>
 #include <shelf/inference/execution/selectors/embedding_selector.h>
@@ -723,7 +724,22 @@ Result<OptimizedLaunchResult> try_launch_elementwise(
     if (herr != hipSuccess)
         return Status::hip_error("elementwise optimized launch", hipGetErrorString(herr),
                                  __FILE__, __LINE__);
-    record_physical_launch(1);
+    uint32_t launches = 1u;
+    if (b.kernel_id == ::shelf::runtime::KernelId::RESIDUAL_ADD &&
+        b.cvec_layer != UINT32_MAX &&
+        ctx.cvec.covers(b.cvec_layer, launch.features)) {
+        const float s_l = ctx.cvec.host_scales[b.cvec_layer];
+        const hipError_t cerr = ::shelf::kernel::launch_cvec_project_bf16(
+            reinterpret_cast<void*>(launch.out0), launch.rows, 1u, launch.features,
+            launch.out0_stride,
+            ctx.cvec.dirs + static_cast<size_t>(b.cvec_layer) * ctx.cvec.hidden,
+            s_l, stream);
+        if (cerr != hipSuccess)
+            return Status::hip_error("residual cvec project launch", hipGetErrorString(cerr),
+                                     __FILE__, __LINE__);
+        launches = 2u;
+    }
+    record_physical_launch(launches);
     record_optimized_op();
     return OptimizedLaunchResult{OptimizedLaunchKind::Launched};
 }
